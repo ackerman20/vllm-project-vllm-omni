@@ -7,12 +7,14 @@ from typing import Any
 import numpy as np
 import torch
 from vllm.config import LoadConfig
+from vllm.utils.torch_utils import set_default_torch_dtype
 
 from vllm_omni.diffusion.cache.teacache.extractors import get_extractor
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.hooks import HookRegistry, ModelHook
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.models.bagel.pipeline_bagel import BagelPipeline
+from vllm_omni.diffusion.models.longcat_image.pipeline_longcat_image import LongCatImagePipeline
 
 
 class DataCollectionHook(ModelHook):
@@ -32,14 +34,15 @@ class DataCollectionHook(ModelHook):
 
     def new_forward(self, module: torch.nn.Module, *args: Any, **kwargs: Any) -> Any:
         ctx = self.extractor_fn(module, *args, **kwargs)
-        modulated_input_cpu = ctx.modulated_input.detach().cpu().numpy()
+        # NOTE: We upcast to float32 to also handle bfloat16.
+        modulated_input_cpu = ctx.modulated_input.detach().cpu().float().numpy()
 
         outputs = ctx.run_transformer_blocks()
         ctx.hidden_states = outputs[0]
         if len(outputs) > 1 and ctx.encoder_hidden_states is not None:
             ctx.encoder_hidden_states = outputs[1]
 
-        model_output_cpu = ctx.hidden_states.detach().cpu().numpy()
+        model_output_cpu = ctx.hidden_states.detach().cpu().float().numpy()
         self.current_trajectory.append((modulated_input_cpu, model_output_cpu))
 
         return ctx.postprocess(ctx.hidden_states)
@@ -61,7 +64,8 @@ class BagelAdapter:
 
         pipeline = BagelPipeline(od_config=od_config)
         loader = DiffusersPipelineLoader(LoadConfig())
-        loader.load_weights(pipeline)
+        with set_default_torch_dtype(od_config.dtype):
+            loader.load_weights(pipeline)
         pipeline.to(device)
         return pipeline
 
@@ -99,8 +103,27 @@ class DefaultAdapter:
         registry.register_hook(hook._HOOK_NAME, hook)
 
 
+class LongCatAdapter(DefaultAdapter):
+    """Adapter for LongCat Image - NOTE: currently this models needs the vLLM
+    context to be correctly configured to actually run the estimation, since it
+    uses vLLM norm layers etc.
+    """
+
+    @staticmethod
+    def load_pipeline(model_path: str, device: str, dtype: torch.dtype) -> Any:
+        od_config = OmniDiffusionConfig.from_kwargs(model=model_path, dtype=dtype)
+        od_config.model_class_name = "LongCatImagePipeline"
+
+        pipeline = LongCatImagePipeline(od_config=od_config)
+        loader = DiffusersPipelineLoader(LoadConfig())
+        loader.load_weights(pipeline)
+        pipeline.to(device)
+        return pipeline
+
+
 _MODEL_ADAPTERS: dict[str, type] = {
     "Bagel": BagelAdapter,
+    "LongCat": LongCatAdapter,
 }
 
 _EPSILON = 1e-6
@@ -157,7 +180,8 @@ class TeaCacheCoefficientEstimator:
             )
 
         adapter = _MODEL_ADAPTERS.get(model_type, DefaultAdapter)
-        self.pipeline = adapter.load_pipeline(model_path, device, dtype)
+        with set_default_torch_dtype(dtype):
+            self.pipeline = adapter.load_pipeline(model_path, device, dtype)
         self.transformer, self.transformer_type = adapter.get_transformer(self.pipeline)
         self.hook = DataCollectionHook(self.transformer_type)
         self.collected_data: list[list[tuple[np.ndarray, np.ndarray]]] = []
@@ -166,13 +190,17 @@ class TeaCacheCoefficientEstimator:
     def collect_from_prompt(self, prompt: str, **generate_kwargs):
         self.hook.start_collection()
         from vllm_omni.diffusion.request import OmniDiffusionRequest
+        from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
-        req = OmniDiffusionRequest(
-            prompt=prompt,
+        params = OmniDiffusionSamplingParams(
             num_inference_steps=generate_kwargs.get("num_inference_steps", 20),
             seed=generate_kwargs.get("seed", 42),
         )
-        self.pipeline.forward(req)
+        req = OmniDiffusionRequest(prompts=[prompt], sampling_params=params)
+        # Explicitly use inference mode to avoid gradients since we
+        # are not creating the pipeline through the model runner
+        with torch.inference_mode():
+            self.pipeline.forward(req)
         trajectory = self.hook.stop_collection()
         if trajectory:
             self.collected_data.append(trajectory)
