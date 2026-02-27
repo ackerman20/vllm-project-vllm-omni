@@ -47,14 +47,7 @@ _MODEL_COEFFICIENTS = {
         -2.00000000e-02,
     ],
     # LongCat Image transformer coefficients
-    # Using Qwen-image to start
-    "LongCatImageTransformer2DModel": [
-        -90.25,
-        95.12,
-        31.15,
-        4.85,
-        -0.017,
-    ],
+    "LongCatImageTransformer2DModel": [116.500, -58.959, 6.909, 1.175, 0.108],
 }
 
 
