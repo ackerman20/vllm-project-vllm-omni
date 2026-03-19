@@ -1247,7 +1247,7 @@ def omni_server(request: pytest.FixtureRequest, run_level: str, model_prefix: st
         server_args = params.server_args or []
 
         # Use a timeout of 120 for stage init unless explicitly set
-        if "--stage-init-timeout" not in server_args:
+        if not any(arg.startswith("--stage-init-timeout") for arg in server_args):
             server_args += ["--stage-init-timeout", "120"]
 
         if stage_config_path is not None:
