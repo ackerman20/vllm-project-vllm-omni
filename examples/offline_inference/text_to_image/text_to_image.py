@@ -48,6 +48,12 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Path to a YAML file containing stage configurations for Omni.",
     )
+    parser.add_argument(
+        "--stage-configs-path",
+        type=str,
+        default=None,
+        help="Path to YAML file containing stage configurations. Overrides auto-detected config.",
+    )
     parser.add_argument("--prompt", default="a cup of coffee on the table", help="Text prompt for image generation.")
     parser.add_argument(
         "--negative-prompt",
@@ -308,6 +314,7 @@ def main():
 
     omni_kwargs = {
         "model": args.model,
+        "stage_configs_path": args.stage_configs_path,
         "enable_layerwise_offload": args.enable_layerwise_offload,
         "vae_use_slicing": args.vae_use_slicing,
         "vae_use_tiling": args.vae_use_tiling,

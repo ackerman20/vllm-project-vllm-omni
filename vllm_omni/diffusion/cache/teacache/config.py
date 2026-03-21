@@ -37,6 +37,18 @@ _MODEL_COEFFICIENTS = {
         3.20000000e00,
         -2.00000000e-02,
     ],
+    # HunyuanImage3 pipeline coefficients
+    # Identity polynomial (rescaled = rel_dist) since FLUX coefficients
+    # produce values too large for HunyuanImage3's time_embed distribution.
+    # HunyuanImage3 rel_dist ranges ~0.12-0.35, identity mapping allows
+    # adjacent steps with small changes to be skipped.
+    "HunyuanImage3Pipeline": [
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+    ],
 }
 
 
