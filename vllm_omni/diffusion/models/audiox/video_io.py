@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import math
+import os
 from typing import Any
 
 import torch
@@ -50,13 +52,56 @@ def tensor_to_audiox_video(frames: torch.Tensor, *, duration: float, target_fps:
 
 
 def read_audiox_video_from_path(path: str, *, seek_time: float, duration: float, target_fps: int) -> torch.Tensor:
-    """Load video from disk; matches AudioX ``read_video`` (requires ``decord``)."""
-    from vllm_omni.diffusion.models.audiox._paths import insert_audiox_repo_path
+    """Load video from disk; aligned with AudioX ``read_video`` but uses integer frame counts.
 
-    insert_audiox_repo_path()
-    from audiox.data.utils import read_video
+    Upstream AudioX ``adjust_video_duration`` uses ``duration * target_fps`` as a float, so
+    ``repeat_times`` can be ``1.0`` and ``tensor.repeat(1.0, 1, 1, 1)`` raises a PyTorch
+    ``TypeError``. We sample with decord and run local :func:`adjust_video_duration` instead.
+    """
+    from decord import VideoReader, cpu
+    from PIL import Image
+    import torchvision.transforms as transforms
 
-    return read_video(path, seek_time=seek_time, duration=duration, target_fps=target_fps)
+    ext = os.path.splitext(path)[1].lower()
+    if ext in (".jpg", ".jpeg", ".png"):
+        resize_transform = transforms.Resize((224, 224))
+        image = Image.open(path).convert("RGB")
+        frame = resize_transform(transforms.ToTensor()(image).unsqueeze(0))
+        target_frames = int(duration * target_fps)
+        frame = frame.repeat(int(math.ceil(target_frames / frame.shape[0])), 1, 1, 1)[:target_frames]
+        if frame.shape[0] != target_frames:
+            raise ValueError(f"Image tiling length mismatch: got {frame.shape[0]}, expected {target_frames}")
+        return frame
+
+    vr = VideoReader(path, ctx=cpu(0))
+    fps = vr.get_avg_fps()
+    total_frames = len(vr)
+    seek_frame = int(seek_time * fps)
+    if duration > 0:
+        total_frames_to_read = int(target_fps * duration)
+        frame_interval = int(math.ceil(fps / target_fps))
+        end_frame = min(seek_frame + total_frames_to_read * frame_interval, total_frames)
+        frame_ids = list(range(seek_frame, end_frame, frame_interval))
+    else:
+        frame_interval = int(math.ceil(fps / target_fps))
+        frame_ids = list(range(0, total_frames, frame_interval))
+
+    frames = torch.from_numpy(vr.get_batch(frame_ids).asnumpy()).permute(0, 3, 1, 2)
+    if frames.dtype != torch.float32:
+        frames = frames.float()
+    if frames.max() > 1.5:
+        frames = frames / 255.0
+    frames = normalize_video_spatial(frames, size=224)
+    if duration > 0:
+        out = adjust_video_duration(frames, duration, target_fps)
+        expected_t = int(duration * target_fps)
+        if out.shape[0] != expected_t:
+            raise ValueError(
+                f"Video length mismatch after resample: got {out.shape[0]} frames, expected {expected_t} "
+                f"(duration={duration}, target_fps={target_fps})."
+            )
+        return out
+    return frames
 
 
 def coerce_video_source(
