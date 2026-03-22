@@ -286,6 +286,11 @@ def load_stage_configs_from_yaml(config_path: str, base_engine_args: dict | None
         # Update base_engine_args with stage-specific engine_args if they exist
         if hasattr(stage_arg, "engine_args") and stage_arg.engine_args is not None:
             base_engine_args_tmp = create_config(merge_configs(base_engine_args_tmp, stage_arg.engine_args))
+        # Keep caller-provided parallel_config authoritative over YAML defaults.
+        # This is required for tests / scripts that toggle EP at runtime while
+        # reusing a fixed stage config file.
+        if "parallel_config" in base_engine_args:
+            base_engine_args_tmp.parallel_config = base_engine_args.parallel_config
         stage_type = getattr(stage_arg, "stage_type", "llm")
         if hasattr(stage_arg, "runtime") and stage_arg.runtime is not None and stage_type != "diffusion":
             base_engine_args_tmp.async_chunk = global_async_chunk

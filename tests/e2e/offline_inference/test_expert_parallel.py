@@ -25,19 +25,21 @@ from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.platforms import current_omni_platform
 
 # Test configuration
-MODELS = ["tencent/HunyuanImage-3.0"]
+MODELS = [os.getenv("VLLM_OMNI_TEST_MODEL", "tencent/HunyuanImage-3.0")]
 PROMPT = "A brown and white dog is running on the grass"
 DEFAULT_HEIGHT = 1024
 DEFAULT_WIDTH = 1024
 DEFAULT_SEED = 1234
 DEFAULT_STEPS = 50
-DEFAULT_GUIDANCE_SCALE = 0.0
+DEFAULT_GUIDANCE_SCALE = float(os.getenv("VLLM_OMNI_TEST_GUIDANCE_SCALE", "0.0"))
 COS_SIM_MEAN_THRESHOLD = 1e-2
 COS_SIM_MAX_THRESHOLD = 1e-2
 MSE_THRESHOLD = 1e-2
 DIFF_MEAN_THRESHOLD = 5e-2
 DIFF_MAX_THRESHOLD = 1
-TOTAL_CARD_NUM = 8
+TOTAL_CARD_NUM = int(os.getenv("VLLM_OMNI_TEST_TOTAL_CARDS", "8"))
+STAGE_CONFIGS_PATH = os.getenv("VLLM_OMNI_TEST_STAGE_CONFIG")
+TEST_GPU_ARCH = os.getenv("VLLM_OMNI_TEST_GPU_ARCH", "H100")
 
 
 class InferenceResult(NamedTuple):
@@ -96,7 +98,13 @@ def _run_inference(
         tensor_parallel_size=tensor_parallel_size,
         enable_expert_parallel=enable_expert_parallel,
     )
-    omni = Omni(model=model_name, parallel_config=parallel_config)
+    omni_kwargs = {
+        "model": model_name,
+        "parallel_config": parallel_config,
+    }
+    if STAGE_CONFIGS_PATH:
+        omni_kwargs["stage_configs_path"] = STAGE_CONFIGS_PATH
+    omni = Omni(**omni_kwargs)
 
     try:
         # Warmup run (not timed)
@@ -146,7 +154,7 @@ EP_TEST_CONFIG = [
 @pytest.mark.core_model
 @pytest.mark.diffusion
 @pytest.mark.parallel
-@hardware_test(res={"cuda": "H100"}, num_cards={"cuda": TOTAL_CARD_NUM})
+@hardware_test(res={"cuda": TEST_GPU_ARCH}, num_cards={"cuda": TOTAL_CARD_NUM})
 @pytest.mark.parametrize("model_name", MODELS)
 def test_ep(model_name):
     baseline_cache: dict[str, InferenceResult] = {}
@@ -163,6 +171,9 @@ def test_ep(model_name):
     print("\n" + "=" * 90)
     print(f"Sequence Parallel Test - Model: {model_name}")
     print(f"Available GPUs: {device_count}")
+    print(f"Configured test GPUs: {TOTAL_CARD_NUM}")
+    if STAGE_CONFIGS_PATH:
+        print(f"Stage config: {STAGE_CONFIGS_PATH}")
     print("=" * 90)
 
     for tensor_parallel_size, enable_ep, height, width, is_perf_test in EP_TEST_CONFIG:
