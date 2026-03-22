@@ -263,7 +263,7 @@ def main():
         # All parameters marked with [tea_cache only] in DiffusionCacheConfig
         cache_config = {
             # TeaCache parameters [tea_cache only]
-            "rel_l1_thresh": 0.2,  # Threshold for accumulated relative L1 distance
+            "rel_l1_thresh": 0.1,  # Threshold for accumulated relative L1 distance
             # Note: coefficients will use model-specific defaults based on model_type
             #       (e.g., QwenImagePipeline or FluxPipeline)
         }
@@ -308,6 +308,7 @@ def main():
 
     omni_kwargs = {
         "model": args.model,
+        "stage_configs_path": args.stage_configs_path,
         "enable_layerwise_offload": args.enable_layerwise_offload,
         "vae_use_slicing": args.vae_use_slicing,
         "vae_use_tiling": args.vae_use_tiling,

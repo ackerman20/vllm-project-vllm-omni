@@ -125,6 +125,63 @@ th {
 | `QwenImageEditPlusPipeline` | Qwen-Image-Edit-2509 | `Qwen/Qwen-Image-Edit-2509` |
 | `QwenImageLayeredPipeline` | Qwen-Image-Layered | `Qwen/Qwen-Image-Layered` |
 | `BagelForConditionalGeneration` | BAGEL (DiT-only) | `ByteDance-Seed/BAGEL-7B-MoT` |
+| `HunyuanImage3Pipeline` | HunyuanImage3 | `tencent/HunyuanImage-3.0-Instruct` |
+
+## HunyuanImage3-Specific Notes
+
+HunyuanImage3 uses a GPT-based architecture with KV cache, which is incompatible with the standard hook-based TeaCache approach. Instead, TeaCache is implemented directly in the denoising loop (loop-level caching).
+
+### Recommended Configuration
+
+For HunyuanImage3, use `rel_l1_thresh=0.1` for the best quality-speed balance:
+
+```python
+omni = Omni(
+    model="tencent/HunyuanImage-3.0-Instruct",
+    cache_backend="tea_cache",
+    cache_config={"rel_l1_thresh": 0.1},
+    stage_configs_path="vllm_omni/model_executor/stage_configs/hunyuan_image3_moe_dit.yaml",
+)
+```
+
+| `rel_l1_thresh` | Speedup | Quality |
+|---|---|---|
+| 0.1 | ~2.75x | Minimal loss (recommended) |
+| 0.2 | ~4.0x | Moderate loss |
+
+### Coefficient Calibration
+
+The polynomial coefficients for HunyuanImage3 were calibrated using `time_embed` relative L1 distance as the input signal (rather than hook-based modulated input used by other models). A calibration script is provided at `vllm_omni/diffusion/cache/teacache/calibrate_hunyuan_teacache.py`.
+
+To recalibrate (e.g., after model updates), set the `TEACACHE_CALIBRATION_FILE` environment variable to enable data collection mode:
+
+```bash
+export TEACACHE_CALIBRATION_FILE=/tmp/hunyuan_teacache_cal.jsonl
+
+python3 examples/offline_inference/text_to_image/text_to_image.py \
+    --model tencent/HunyuanImage-3.0-Instruct \
+    --stage-configs-path vllm_omni/model_executor/stage_configs/hunyuan_image3_moe_dit.yaml \
+    --prompt "A photo of a cat" \
+    --output output.png
+```
+
+When this env var is set, the denoising loop collects `(emb_rel_l1, output_rel_l1)` pairs per step (each TP rank writes to a separate file `<base>.<rank>` to avoid race conditions). Run multiple prompts, then fit coefficients with `np.polyfit`:
+
+```python
+import json, glob, numpy as np
+
+xs, ys = [], []
+for f in sorted(glob.glob("/tmp/hunyuan_teacache_cal.jsonl.*")):
+    for line in open(f):
+        d = json.loads(line)
+        xs.append(d["emb_rel_l1"])
+        ys.append(d["output_rel_l1"])
+
+coefficients = np.polyfit(xs, ys, 4).tolist()
+print(f"Coefficients: {coefficients}")
+```
+
+Update the coefficients in `vllm_omni/diffusion/cache/teacache/config.py` under `_MODEL_COEFFICIENTS["HunyuanImage3Pipeline"]`.
 
 ### VideoGen
 
