@@ -25,6 +25,31 @@ _TEXT_VIDEO_TASKS = frozenset({"tv2a", "tv2m"})
 _VIDEO_CONDITIONED_TASKS = _VIDEO_ONLY_TASKS | _TEXT_VIDEO_TASKS
 
 
+def _resolve_audiox_rel_ckpt_paths(obj: Any, model_root: str) -> None:
+    """Turn relative ``pretransform_ckpt_path`` entries in bundle config into absolute paths.
+
+    Upstream configs often use ``./model/VAE.ckpt`` (cwd-dependent); diffusion workers may
+    not run with the bundle as cwd.
+    """
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k == "pretransform_ckpt_path" and isinstance(v, str) and v.strip() and not os.path.isabs(v):
+                rel = v.strip()
+                cand = os.path.normpath(os.path.join(model_root, rel))
+                if os.path.isfile(cand):
+                    obj[k] = cand
+                else:
+                    base = os.path.basename(rel)
+                    alt = os.path.join(model_root, base)
+                    if os.path.isfile(alt):
+                        obj[k] = alt
+            else:
+                _resolve_audiox_rel_ckpt_paths(v, model_root)
+    elif isinstance(obj, list):
+        for item in obj:
+            _resolve_audiox_rel_ckpt_paths(item, model_root)
+
+
 def _resolve_model_paths(model_root: str) -> tuple[str, str, str | None]:
     model_root = os.path.abspath(model_root)
     index_path = os.path.join(model_root, "model_index.json")
@@ -42,6 +67,39 @@ def _resolve_model_paths(model_root: str) -> tuple[str, str, str | None]:
     cfg = os.path.join(model_root, "config.json")
     ckpt = os.path.join(model_root, "model.ckpt")
     return cfg, ckpt, None
+
+
+def _audio_conditioning_input_samples(model_config: dict[str, Any]) -> int | None:
+    """Waveform length (per channel) so ``AudioAutoencoderConditionerv2`` encode matches ``latent_seq_len``.
+
+    Upstream ties ``proj_features_128`` to ``latent_seq_len``; input length must match
+    ``latent_seq_len * pretransform.downsampling_ratio`` (see ``audiox/models/conditioners.py``).
+    """
+    try:
+        m = model_config.get("model")
+        if not isinstance(m, dict):
+            return None
+        cond = m.get("conditioning")
+        if not isinstance(cond, dict):
+            return None
+        for item in cond.get("configs", []):
+            if not isinstance(item, dict) or item.get("id") != "audio_prompt":
+                continue
+            c = item.get("config")
+            if not isinstance(c, dict):
+                continue
+            ls = c.get("latent_seq_len")
+            pt = c.get("pretransform_config")
+            ds = None
+            if isinstance(pt, dict):
+                ptc = pt.get("config")
+                if isinstance(ptc, dict):
+                    ds = ptc.get("downsampling_ratio")
+            if ls is not None and ds is not None:
+                return int(ls) * int(ds)
+    except (TypeError, ValueError):
+        return None
+    return None
 
 
 def _conditioning_item(
@@ -103,6 +161,10 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
     """
 
     support_audio_output: ClassVar[bool] = True
+    # ``CLIPWithSyncWithEmptyFeatureConditioner`` hard-codes ``duration = 10`` (seconds) and a positional
+    # embedding of length ``duration * video_fps`` (see ``audiox/models/conditioners.py``). Video tensors
+    # must match that length or forward fails (e.g. ``video_hidden += Temp_pos_embedding``).
+    _CLIP_SYNC_DURATION_SEC: ClassVar[float] = 10.0
 
     def __init__(
         self,
@@ -126,6 +188,7 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
 
         with open(config_path, encoding="utf-8") as f:
             self._model_config: dict[str, Any] = json.load(f)
+        _resolve_audiox_rel_ckpt_paths(self._model_config, self._model_root)
 
         audiox_src_root()
         insert_audiox_repo_path()
@@ -146,15 +209,36 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
             model.pretransform.load_state_dict(load_ckpt_state_dict(pretransform_path), strict=False)
 
         model.to(self.device).eval().requires_grad_(False)
+        # Diffusion init often uses bf16 (``od_config.dtype``). Upstream AudioX still forces fp32 in
+        # places (e.g. T5 ``proj_out(embeddings.float())``), so mixed dtypes reach MAF gating and fail.
+        # Stock AudioX inference is effectively float32; align the full module tree here.
+        model.to(torch.float32)
         self._model = model
         self._sample_rate = int(self._model_config.get("sample_rate", 48000))
         self._sample_size = int(self._model_config.get("sample_size", self._sample_rate * 10))
         self._target_fps = int(self._model_config.get("video_fps", 5))
         self._model_type = self._model_config.get("model_type", "diffusion_cond")
+        ac_samples = _audio_conditioning_input_samples(self._model_config)
+        self._audio_conditioning_samples = ac_samples if ac_samples is not None else self._sample_size
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         del weights
-        return set()
+        # Weights are loaded in __init__ via AudioX ``copy_state_dict``; the diffusers loader
+        # still calls this hook and would treat an empty set as "nothing loaded".
+        names = {n for n, _ in self.named_parameters()}
+        names.update(n for n, _ in self.named_buffers())
+        return names
+
+    def _conditioning_dtype(self) -> torch.dtype:
+        """Dtype of loaded AudioX weights (e.g. bf16 when ``od_config.dtype`` is used in the loader)."""
+        model = getattr(self, "_model", None)
+        if model is None:
+            return torch.float32
+        try:
+            p = next(model.parameters())
+        except StopIteration:
+            return torch.float32
+        return p.dtype if p.dtype.is_floating_point else torch.float32
 
     @staticmethod
     def _normalize_task(task: str | None) -> str | None:
@@ -198,16 +282,21 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
         extra: dict[str, Any],
         sp: Any,
         seconds_start: float,
-        user_seconds_total: float,
         sample_rate: int,
         device: torch.device,
+        cond_dtype: torch.dtype = torch.float32,
+        conditioning_audio_samples: int | None = None,
     ) -> list[torch.Tensor]:
         out: list[torch.Tensor] = []
-        target_len = int(sample_rate * user_seconds_total)
+        if conditioning_audio_samples is not None:
+            target_len = int(conditioning_audio_samples)
+        else:
+            target_len = self._audio_conditioning_samples
+        cond_seconds = float(target_len) / float(sample_rate)
         for i, _raw in enumerate(raw_prompts):
             src = self._resolve_audio_source(_raw, extra, sp, i)
             if src is None:
-                out.append(torch.zeros(2, target_len, device=device, dtype=torch.float32))
+                out.append(torch.zeros(2, target_len, device=device, dtype=cond_dtype))
                 continue
             try:
                 out.append(
@@ -215,9 +304,9 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
                         src,
                         model_sample_rate=sample_rate,
                         seconds_start=seconds_start,
-                        seconds_total=user_seconds_total,
+                        seconds_total=cond_seconds,
                         device=device,
-                    )
+                    ).to(dtype=cond_dtype)
                 )
             except (OSError, TypeError, ValueError) as e:
                 raise ValueError(f"Failed to load AudioX reference audio for batch item {i}: {e}") from e
@@ -233,10 +322,11 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
         user_seconds_total: float,
         target_fps: int,
         device: torch.device,
+        cond_dtype: torch.dtype = torch.float32,
     ) -> list[torch.Tensor]:
+        clip_frames = int(round(self._CLIP_SYNC_DURATION_SEC * target_fps))
         if task_norm not in _VIDEO_CONDITIONED_TASKS:
-            n_frames = int(target_fps * user_seconds_total)
-            empty = torch.zeros(n_frames, 3, 224, 224, device=device, dtype=torch.float32)
+            empty = torch.zeros(clip_frames, 3, 224, 224, device=device, dtype=cond_dtype)
             return [empty for _ in raw_prompts]
 
         tensors: list[torch.Tensor] = []
@@ -252,10 +342,10 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
             vt = coerce_video_source(
                 src,
                 seek_time=seconds_start,
-                duration=user_seconds_total,
+                duration=float(self._CLIP_SYNC_DURATION_SEC),
                 target_fps=target_fps,
             )
-            tensors.append(vt.to(device=device, dtype=torch.float32))
+            tensors.append(vt.to(device=device, dtype=cond_dtype))
         return tensors
 
     def forward(
@@ -300,17 +390,18 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
         device = self.device
         target_fps = self._target_fps
         sample_rate = self._sample_rate
+        cond_dtype = self._conditioning_dtype()
 
-        sync_features = torch.zeros(1, 240, 768, device=device, dtype=torch.float32)
+        sync_features = torch.zeros(1, 240, 768, device=device, dtype=cond_dtype)
 
         audio_prompt_list = self._audio_prompt_tensors(
             raw_prompts=list(req.prompts),
             extra=ex,
             sp=sp,
             seconds_start=seconds_start,
-            user_seconds_total=user_seconds_total,
             sample_rate=sample_rate,
             device=device,
+            cond_dtype=cond_dtype,
         )
 
         video_tensors_list = self._video_feature_tensors(
@@ -321,6 +412,7 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
             user_seconds_total=user_seconds_total,
             target_fps=target_fps,
             device=device,
+            cond_dtype=cond_dtype,
         )
 
         conditioning: list[dict[str, Any]] = []
