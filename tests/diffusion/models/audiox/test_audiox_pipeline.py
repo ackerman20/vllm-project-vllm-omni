@@ -5,6 +5,7 @@ import os
 from unittest import mock
 
 import pytest
+import torch
 
 from vllm_omni.diffusion.registry import DiffusionModelRegistry
 
@@ -23,6 +24,45 @@ def test_audiox_pipeline_requires_model_files(tmp_path):
         from vllm_omni.diffusion.models.audiox.pipeline_audiox import AudioXPipeline
 
         AudioXPipeline(od_config=cfg)
+
+
+def test_audiox_pipeline_normalize_task_and_v2_requires_video():
+    from vllm_omni.diffusion.models.audiox.pipeline_audiox import AudioXPipeline
+
+    assert AudioXPipeline._normalize_task(" V2A ") == "v2a"
+    assert AudioXPipeline._text_for_task("v2a", "hello") == ""
+
+    raw = AudioXPipeline.__new__(AudioXPipeline)
+    with pytest.raises(ValueError, match="requires video"):
+        AudioXPipeline._video_feature_tensors(
+            raw,
+            task_norm="v2a",
+            raw_prompts=[{"prompt": ""}],
+            extra={},
+            seconds_start=0.0,
+            user_seconds_total=1.0,
+            target_fps=2,
+            device=torch.device("cpu"),
+        )
+
+
+def test_audiox_pipeline_v2_accepts_tensor_video():
+    from vllm_omni.diffusion.models.audiox.pipeline_audiox import AudioXPipeline
+
+    raw = AudioXPipeline.__new__(AudioXPipeline)
+    vt = torch.zeros(4, 3, 224, 224)
+    tensors = AudioXPipeline._video_feature_tensors(
+        raw,
+        task_norm="v2m",
+        raw_prompts=[{"prompt": "", "multi_modal_data": {"video": vt}}],
+        extra={},
+        seconds_start=0.0,
+        user_seconds_total=1.0,
+        target_fps=4,
+        device=torch.device("cpu"),
+    )
+    assert len(tensors) == 1
+    assert tensors[0].shape == (4, 3, 224, 224)
 
 
 def test_audiox_pipeline_requires_audiox_src(tmp_path):

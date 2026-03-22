@@ -12,16 +12,16 @@ from typing import Any, ClassVar
 
 import torch
 from torch import nn
-from vllm.logger import init_logger
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.utils import get_local_device
+from vllm_omni.diffusion.models.audiox.video_io import coerce_video_source
 from vllm_omni.diffusion.models.interface import SupportAudioOutput
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 
-logger = init_logger(__name__)
-
 _AUDIOX_ENV_SRC = "AUDIOX_SRC"
+
+_VIDEO_ONLY_TASKS = frozenset({"v2a", "v2m"})
 
 
 def _audiox_repository_root() -> str:
@@ -62,10 +62,14 @@ def _resolve_model_paths(model_root: str) -> tuple[str, str, str | None]:
 class AudioXPipeline(nn.Module, SupportAudioOutput):
     """AudioX conditional diffusion.
 
-    Text-only generation (T2A / T2M) uses zero video and zero reference-audio tensors, matching
-    upstream ``generate_cond`` when no video or audio file is provided. Set ``audiox_task`` to
-    ``'t2a'`` or ``'t2m'`` for traceability; conditioning is the same—prompt wording distinguishes
-    general audio vs music. Video / TV* tasks are planned in follow-up commits.
+    Tasks (``audiox_task`` or ``extra_args["audiox_task"]``):
+
+    - ``t2a`` / ``t2m``: text-to-audio / text-to-music — zero video and zero reference audio.
+    - ``v2a`` / ``v2m``: video-to-audio / video-to-music — real video frames, empty text prompt;
+      provide video via ``extra_args["video_path"]``, ``extra_args["video_paths"]`` (per batch item),
+      or each prompt dict's ``multi_modal_data["video"]`` (path string or ``[T, 3, H, W]`` tensor).
+
+    ``tv2a`` / ``tv2m`` (prompt + video) are handled in a follow-up commit.
 
     Requires ``AUDIOX_SRC`` (clone of https://github.com/ZeyueT/AudioX) and ``od_config.model``
     pointing at a directory containing ``config.json`` and ``model.ckpt``, or a ``model_index.json``
@@ -125,6 +129,63 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
         del weights
         return set()
 
+    @staticmethod
+    def _normalize_task(task: str | None) -> str | None:
+        if task is None:
+            return None
+        t = str(task).strip().lower()
+        return t or None
+
+    @staticmethod
+    def _text_for_task(task_norm: str | None, prompt: str) -> str:
+        if task_norm in _VIDEO_ONLY_TASKS:
+            return ""
+        return prompt
+
+    def _resolve_video_source(self, raw_prompt: Any, extra: dict[str, Any], batch_index: int) -> Any:
+        if isinstance(raw_prompt, dict):
+            mm = raw_prompt.get("multi_modal_data") or {}
+            v = mm.get("video")
+            if v is not None:
+                return v
+        paths = extra.get("video_paths")
+        if isinstance(paths, (list, tuple)) and batch_index < len(paths):
+            return paths[batch_index]
+        return extra.get("video_path")
+
+    def _video_feature_tensors(
+        self,
+        *,
+        task_norm: str | None,
+        raw_prompts: list[Any],
+        extra: dict[str, Any],
+        seconds_start: float,
+        user_seconds_total: float,
+        target_fps: int,
+        device: torch.device,
+    ) -> list[torch.Tensor]:
+        if task_norm not in _VIDEO_ONLY_TASKS:
+            n_frames = int(target_fps * user_seconds_total)
+            empty = torch.zeros(n_frames, 3, 224, 224, device=device, dtype=torch.float32)
+            return [empty for _ in raw_prompts]
+
+        tensors: list[torch.Tensor] = []
+        for i, _raw in enumerate(raw_prompts):
+            src = self._resolve_video_source(_raw, extra, i)
+            if src is None:
+                raise ValueError(
+                    f"audiox_task={task_norm!r} requires video input: set extra_args['video_path'], "
+                    "extra_args['video_paths'], or multi_modal_data['video'] on the prompt dict."
+                )
+            vt = coerce_video_source(
+                src,
+                seek_time=seconds_start,
+                duration=user_seconds_total,
+                target_fps=target_fps,
+            )
+            tensors.append(vt.to(device=device, dtype=torch.float32))
+        return tensors
+
     def forward(
         self,
         req: OmniDiffusionRequest,
@@ -141,6 +202,7 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
 
         sp = req.sampling_params
         task = sp.audiox_task or (sp.extra_args.get("audiox_task") if sp.extra_args else None)
+        task_norm = self._normalize_task(task)
 
         steps = sp.num_inference_steps if sp.num_inference_steps is not None else 100
         ex = sp.extra_args or {}
@@ -167,20 +229,30 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
         target_fps = self._target_fps
         sample_rate = self._sample_rate
 
-        n_frames = int(target_fps * user_seconds_total)
-        video_tensors = torch.zeros(n_frames, 3, 224, 224, device=device, dtype=torch.float32)
         sync_features = torch.zeros(1, 240, 768, device=device, dtype=torch.float32)
         audio_prompt = torch.zeros(2, int(sample_rate * user_seconds_total), device=device, dtype=torch.float32)
 
+        video_tensors_list = self._video_feature_tensors(
+            task_norm=task_norm,
+            raw_prompts=list(req.prompts),
+            extra=ex,
+            seconds_start=seconds_start,
+            user_seconds_total=user_seconds_total,
+            target_fps=target_fps,
+            device=device,
+        )
+
         conditioning: list[dict[str, Any]] = []
-        for prompt in prompts:
+        for i, prompt in enumerate(prompts):
+            text = self._text_for_task(task_norm, prompt)
+            vt = video_tensors_list[i]
             conditioning.append(
                 {
                     "video_prompt": {
-                        "video_tensors": video_tensors.unsqueeze(0),
+                        "video_tensors": vt.unsqueeze(0),
                         "video_sync_frames": sync_features,
                     },
-                    "text_prompt": prompt,
+                    "text_prompt": text,
                     "audio_prompt": audio_prompt.unsqueeze(0),
                     "seconds_start": seconds_start,
                     "seconds_total": seconds_model,
@@ -190,11 +262,12 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
         negative_conditioning: list[dict[str, Any]] | None = None
         if neg is not None and guidance_scale > 1.0:
             negative_conditioning = []
-            for nprompt in neg:
+            for i, nprompt in enumerate(neg):
+                vt = video_tensors_list[i]
                 negative_conditioning.append(
                     {
                         "video_prompt": {
-                            "video_tensors": video_tensors.unsqueeze(0),
+                            "video_tensors": vt.unsqueeze(0),
                             "video_sync_frames": sync_features,
                         },
                         "text_prompt": nprompt,
@@ -226,4 +299,4 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
             scale_phi=cfg_rescale,
         )
 
-        return DiffusionOutput(output=audio, custom_output={"audiox_task": task})
+        return DiffusionOutput(output=audio, custom_output={"audiox_task": task_norm or task})

@@ -274,7 +274,7 @@ class OmniDiffusionSamplingParams:
     # Extra parameters that might be needed by specific pipeline implementations
     extra_args: dict[str, Any] = field(default_factory=dict)
 
-    # AudioX: text-to-audio vs text-to-music (same conditioning path; prompt style differs).
+    # AudioX: t2a/t2m (text), v2a/v2m (video), tv2a/tv2m (text+video) when supported.
     audiox_task: str | None = None
 
     # Misc
