@@ -63,6 +63,15 @@ The following table shows which models are currently supported by parallelism me
 | **Wan2.2** | `Wan-AI/Wan2.2-T2V-A14B-Diffusers` | ✅ | ✅ | ✅ | ✅ | ✅ |
 | **LTX-2** | `Lightricks/LTX-2` | ✅ | ✅ | ✅ | ❌ | ❌ |
 
+### AudioGen
+
+| Model | Model Identifier | Ulysses-SP | Ring-Attention | Tensor-Parallel | HSDP | VAE-Patch-Parallel |
+|-------|------------------|:----------:|:--------------:|:---------------:|:----:|:------------------:|
+| **AudioX** | `HKUSTAudio/AudioX-MAF-MMDiT` | ❌ | ❌ | ❌ | ❌ | ❌ |
+
+!!! note "AudioX parallelism"
+    Ulysses-SP, Ring-Attention, tensor parallelism, HSDP, and VAE patch parallelism are **not yet validated** for `AudioXPipeline`. Values above are **unsupported** until the stack is exercised and documented.
+
 ### Tensor Parallelism
 
 Tensor parallelism splits model parameters across GPUs. In vLLM-Omni, tensor parallelism is configured via `DiffusionParallelConfig.tensor_parallel_size`.
