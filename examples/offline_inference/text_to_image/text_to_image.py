@@ -48,12 +48,6 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Path to a YAML file containing stage configurations for Omni.",
     )
-    parser.add_argument(
-        "--stage-configs-path",
-        type=str,
-        default=None,
-        help="Path to YAML file containing stage configurations. Overrides auto-detected config.",
-    )
     parser.add_argument("--prompt", default="a cup of coffee on the table", help="Text prompt for image generation.")
     parser.add_argument(
         "--negative-prompt",
@@ -269,7 +263,7 @@ def main():
         # All parameters marked with [tea_cache only] in DiffusionCacheConfig
         cache_config = {
             # TeaCache parameters [tea_cache only]
-            "rel_l1_thresh": 0.2,  # Threshold for accumulated relative L1 distance
+            "rel_l1_thresh": 0.1,  # Threshold for accumulated relative L1 distance
             # Note: coefficients will use model-specific defaults based on model_type
             #       (e.g., QwenImagePipeline or FluxPipeline)
         }

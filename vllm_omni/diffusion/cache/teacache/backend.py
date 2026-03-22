@@ -158,7 +158,11 @@ class TeaCacheBackend(CacheBackend):
         """
         # HunyuanImage3: tea cache state is managed inside the denoising loop,
         # so refresh is a no-op (state is re-initialized every __call__).
-        if hasattr(pipeline, "_tea_cache_config"):
+        if (
+            hasattr(pipeline, "_tea_cache_config")
+            and isinstance(pipeline._tea_cache_config, TeaCacheConfig)
+            and pipeline.__class__.__name__ == "HunyuanImage3Pipeline"
+        ):
             if verbose:
                 logger.debug(f"TeaCache state refreshed for HunyuanImage3 (num_inference_steps={num_inference_steps})")
             return

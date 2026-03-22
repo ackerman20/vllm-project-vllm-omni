@@ -38,16 +38,14 @@ _MODEL_COEFFICIENTS = {
         -2.00000000e-02,
     ],
     # HunyuanImage3 pipeline coefficients
-    # Identity polynomial (rescaled = rel_dist) since FLUX coefficients
-    # produce values too large for HunyuanImage3's time_embed distribution.
-    # HunyuanImage3 rel_dist ranges ~0.12-0.35, identity mapping allows
-    # adjacent steps with small changes to be skipped.
+    # Calibrated via polyfit on 3920 data points (80 prompts × 49 steps).
+    # Maps time_embed rel_l1 (range ~0.12-0.54) to output rel_l1 (range ~0.01-0.53).
     "HunyuanImage3Pipeline": [
-        0.0,
-        0.0,
-        0.0,
-        1.0,
-        0.0,
+        1.04117826e02,
+        -1.26848482e02,
+        5.68168652e01,
+        -1.04182570e01,
+        6.78098549e-01,
     ],
 }
 

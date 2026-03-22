@@ -4,6 +4,7 @@
 import inspect
 import logging
 import math
+import os
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, cast
@@ -2405,6 +2406,18 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
             tc_prev_pred = None
             tc_cnt = 0
 
+        # ---- TeaCache calibration mode ----
+        # When TEACACHE_CALIBRATION_FILE env var is set, collect (emb_rel_l1, output_rel_l1)
+        # pairs for polynomial coefficient estimation. All steps are computed.
+        # Each TP rank writes to a separate file (<base>.<rank>) to avoid race conditions.
+        _calibration_base = os.environ.get("TEACACHE_CALIBRATION_FILE", None)
+        _calibration_file = None
+        if _calibration_base is not None:
+            from vllm_omni.diffusion.distributed.parallel_state import get_tp_rank
+            _calibration_file = f"{_calibration_base}.{get_tp_rank()}"
+        _cal_prev_mod = None
+        _cal_prev_pred = None
+
         with self.progress_bar(total=num_inference_steps) as progress_bar:
             for i, t in enumerate(timesteps):
                 # expand the latents if we are doing classifier free guidance
@@ -2415,7 +2428,7 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
 
                 # ---- TeaCache: decide whether to compute or reuse ----
                 should_compute = True
-                if tea_cache_config is not None:
+                if tea_cache_config is not None and _calibration_base is None:
                     with torch.no_grad():
                         # Use timestep embedding as the modulated input for cache decision
                         cur_mod = self.model.time_embed(t.unsqueeze(0))
@@ -2432,6 +2445,11 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
                     tc_prev_mod = cur_mod.detach()
 
                 if should_compute:
+                    # Calibration: record time_embed before forward
+                    if _calibration_file is not None:
+                        with torch.no_grad():
+                            _cal_cur_mod = self.model.time_embed(t.unsqueeze(0))
+
                     model_inputs = self.model.prepare_inputs_for_generation(
                         input_ids,
                         images=latent_model_input,
@@ -2443,6 +2461,32 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
                         model_output = self.model.forward_call(**model_inputs, first_step=(i == 0))
                         pred = model_output["diffusion_prediction"]
                     pred = pred.to(dtype=torch.float32)
+
+                    # Calibration: record (emb_rel_l1, output_rel_l1)
+                    if _calibration_file is not None and _cal_prev_mod is not None:
+                        import json as _json
+
+                        _emb_diff = (
+                            ((_cal_cur_mod - _cal_prev_mod).abs().mean() / (_cal_prev_mod.abs().mean() + 1e-6))
+                            .cpu()
+                            .item()
+                        )
+                        _out_diff = (
+                            ((pred - _cal_prev_pred).abs().mean() / (_cal_prev_pred.abs().mean() + 1e-6)).cpu().item()
+                        )
+                        with open(_calibration_file, "a") as _f:
+                            _f.write(
+                                _json.dumps(
+                                    {
+                                        "emb_rel_l1": _emb_diff,
+                                        "output_rel_l1": _out_diff,
+                                    }
+                                )
+                                + "\n"
+                            )
+                    if _calibration_file is not None:
+                        _cal_prev_mod = _cal_cur_mod.detach()
+                        _cal_prev_pred = pred.clone()
 
                     if tea_cache_config is not None:
                         tc_prev_pred = pred.clone()
