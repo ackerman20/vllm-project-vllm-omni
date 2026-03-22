@@ -10,6 +10,8 @@ can resolve the pipeline the same way as other diffusers-style bundles.
 Example::
 
     python download_audiox.py --output-dir ./audiox_weights
+    # Smaller checkpoint (~5.5 GB instead of ~11 GB for model.ckpt):
+    python download_audiox.py --output-dir ./audiox_weights --small
 """
 
 from __future__ import annotations
@@ -22,8 +24,10 @@ from pathlib import Path
 
 from huggingface_hub import snapshot_download
 
-
+# Full MAF+MMDiT checkpoint (~11 GB model.ckpt on HF).
 DEFAULT_REPO = "HKUSTAudio/AudioX-MAF-MMDiT"
+# Smaller MAF-only checkpoint (~5.5 GB model.ckpt). Same `config.json` shape; use when disk is tight.
+SMALL_REPO = "HKUSTAudio/AudioX-MAF"
 
 
 def timed_download(repo_id: str, local_dir: str, *, allow_patterns: list[str] | None) -> None:
@@ -69,8 +73,13 @@ def main() -> None:
     parser.add_argument(
         "--repo-id",
         type=str,
-        default=DEFAULT_REPO,
-        help=f"Hugging Face model repo (default: {DEFAULT_REPO}).",
+        default=None,
+        help=f"Hugging Face model repo (default: {DEFAULT_REPO}, or {SMALL_REPO} if --small).",
+    )
+    parser.add_argument(
+        "--small",
+        action="store_true",
+        help=f"Download {SMALL_REPO} (~5.5 GB ckpt) instead of {DEFAULT_REPO} (~11 GB ckpt).",
     )
     parser.add_argument(
         "--full",
@@ -79,6 +88,10 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    repo_id = args.repo_id
+    if repo_id is None:
+        repo_id = SMALL_REPO if args.small else DEFAULT_REPO
+
     output_dir = os.path.abspath(args.output_dir)
     os.makedirs(output_dir, exist_ok=True)
 
@@ -86,7 +99,7 @@ def main() -> None:
     if args.full:
         allow_patterns.extend(["VAE.ckpt", "synchformer_state_dict.pth"])
 
-    timed_download(args.repo_id, output_dir, allow_patterns=allow_patterns)
+    timed_download(repo_id, output_dir, allow_patterns=allow_patterns)
     write_bundle_metadata(output_dir)
     print("\nNext: clone AudioX to ~/AudioX (or any path), then `pip install -e .` in that repo.")
     print("Export AUDIOX_SRC to that directory before running multimodal_to_audio.py.")

@@ -251,9 +251,9 @@ def _audiox_pipeline_stub_for_forward():
     ("tv2m", "symphony"),
 ])
 def test_audiox_forward_all_six_tasks_conditioning_text(task: str, expected_text: str):
+    from vllm_omni.diffusion.models.audiox.pipeline_audiox import AudioXPipeline
     from vllm_omni.diffusion.request import OmniDiffusionRequest
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
-    from vllm_omni.diffusion.models.audiox.pipeline_audiox import AudioXPipeline
 
     vt = torch.zeros(10, 3, 224, 224)
     if task in ("t2a", "t2m"):
@@ -287,9 +287,9 @@ def test_audiox_forward_all_six_tasks_conditioning_text(task: str, expected_text
 
 
 def test_audiox_forward_negative_conditioning_when_cfg_and_neg_prompt():
+    from vllm_omni.diffusion.models.audiox.pipeline_audiox import AudioXPipeline
     from vllm_omni.diffusion.request import OmniDiffusionRequest
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
-    from vllm_omni.diffusion.models.audiox.pipeline_audiox import AudioXPipeline
 
     vt = torch.zeros(8, 3, 224, 224)
     prompts = [
