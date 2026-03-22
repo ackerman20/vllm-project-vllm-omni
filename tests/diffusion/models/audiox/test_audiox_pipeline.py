@@ -51,9 +51,9 @@ def test_audiox_pipeline_audio_prompt_from_tensor():
         extra={},
         sp=sp,
         seconds_start=0.0,
-        user_seconds_total=1.0,
         sample_rate=80,
         device=torch.device("cpu"),
+        conditioning_audio_samples=80,
     )
     assert tensors[0].shape == (2, 80)
 
@@ -110,7 +110,7 @@ def test_audiox_pipeline_video_tasks_load_mm_tensor(task_norm: str):
         target_fps=4,
         device=torch.device("cpu"),
     )
-    assert tensors[0].shape == (4, 3, 224, 224)
+    assert tensors[0].shape == (10 * 4, 3, 224, 224)
 
 
 def test_audiox_pipeline_tv2_requires_video():
@@ -181,7 +181,7 @@ def test_audiox_text_only_tasks_zero_video_shape(task: str):
         target_fps=fps,
         device=torch.device("cpu"),
     )
-    n_frames = int(fps * seconds)
+    n_frames = int(10.0 * fps)
     assert tensors[0].shape == (n_frames, 3, 224, 224)
     assert tensors[0].abs().max().item() == 0.0
 
@@ -233,9 +233,11 @@ def _audiox_pipeline_stub_for_forward():
     p = AudioXPipeline.__new__(AudioXPipeline)
     p.od_config = OmniDiffusionConfig(model="x")
     p.device = torch.device("cpu")
-    p._model = object()
+    # ``forward`` calls ``_conditioning_dtype()`` which reads ``next(_model.parameters())``.
+    object.__setattr__(p, "_model", torch.nn.Linear(1, 1))
     p._sample_rate = 100
     p._sample_size = 200
+    p._audio_conditioning_samples = 200
     p._target_fps = 5
     p._model_type = "diffusion_cond"
     p._generate_diffusion_cond = mock.Mock(return_value=torch.zeros(1, 2, 32))
@@ -321,3 +323,52 @@ def test_omni_diffusion_sampling_params_has_audiox_fields():
     sp = OmniDiffusionSamplingParams(audiox_task="t2a", audiox_audio_path="/x.wav")
     assert sp.audiox_task == "t2a"
     assert sp.audiox_audio_path == "/x.wav"
+
+
+def test_audiox_pipeline_init_promotes_inner_model_to_float32(tmp_path, monkeypatch):
+    """Regression: full ``model.to(torch.float32)`` so MAF / T5 paths do not mix bf16 vs fp32."""
+    pytest.importorskip("audiox")
+    import audiox.models.factory as audiox_factory
+    import audiox.models.utils as audiox_model_utils
+    import audiox.training.utils as audiox_training_utils
+
+    audiox_root = os.environ.get("AUDIOX_SRC", "/root/AudioX")
+    if not os.path.isdir(os.path.join(audiox_root, "audiox")):
+        pytest.skip("AUDIOX_SRC not set or invalid (need audiox package directory)")
+
+    monkeypatch.setenv("AUDIOX_SRC", audiox_root)
+
+    monkeypatch.setattr(
+        audiox_factory,
+        "create_model_from_config",
+        lambda _cfg: torch.nn.Linear(2, 2, dtype=torch.bfloat16),
+    )
+    monkeypatch.setattr(audiox_model_utils, "load_ckpt_state_dict", lambda _path: {})
+    monkeypatch.setattr(
+        audiox_training_utils,
+        "copy_state_dict",
+        lambda _model, _state_dict: None,
+    )
+
+    (tmp_path / "config.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "model.ckpt").write_bytes(b"")
+
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.audiox.pipeline_audiox import AudioXPipeline
+
+    cfg = OmniDiffusionConfig(model=str(tmp_path), model_class_name="AudioXPipeline")
+    pipe = AudioXPipeline(od_config=cfg)
+
+    assert pipe._conditioning_dtype() == torch.float32
+    assert all(p.dtype == torch.float32 for p in pipe._model.parameters())
+
+
+def test_audiox_pipeline_conditioning_dtype_follows_first_float_parameter():
+    from vllm_omni.diffusion.models.audiox.pipeline_audiox import AudioXPipeline
+
+    raw = AudioXPipeline.__new__(AudioXPipeline)
+    object.__setattr__(raw, "_model", torch.nn.Linear(1, 1, dtype=torch.bfloat16))
+    assert raw._conditioning_dtype() == torch.bfloat16
+
+    object.__setattr__(raw, "_model", torch.nn.Linear(1, 1, dtype=torch.float32))
+    assert raw._conditioning_dtype() == torch.float32
