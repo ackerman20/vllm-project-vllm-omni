@@ -22,6 +22,8 @@ from vllm_omni.diffusion.request import OmniDiffusionRequest
 _AUDIOX_ENV_SRC = "AUDIOX_SRC"
 
 _VIDEO_ONLY_TASKS = frozenset({"v2a", "v2m"})
+_TEXT_VIDEO_TASKS = frozenset({"tv2a", "tv2m"})
+_VIDEO_CONDITIONED_TASKS = _VIDEO_ONLY_TASKS | _TEXT_VIDEO_TASKS
 
 
 def _audiox_repository_root() -> str:
@@ -65,11 +67,13 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
     Tasks (``audiox_task`` or ``extra_args["audiox_task"]``):
 
     - ``t2a`` / ``t2m``: text-to-audio / text-to-music — zero video and zero reference audio.
-    - ``v2a`` / ``v2m``: video-to-audio / video-to-music — real video frames, empty text prompt;
-      provide video via ``extra_args["video_path"]``, ``extra_args["video_paths"]`` (per batch item),
-      or each prompt dict's ``multi_modal_data["video"]`` (path string or ``[T, 3, H, W]`` tensor).
+    - ``v2a`` / ``v2m``: video-to-audio / video-to-music — real video, **empty** text (same as upstream
+      when only video is provided).
+    - ``tv2a`` / ``tv2m``: text + video — same video inputs as above, **non-empty** text per batch item;
+      MAF sees both modalities via the shared ``video_prompt`` / ``text_prompt`` conditioning dict.
 
-    ``tv2a`` / ``tv2m`` (prompt + video) are handled in a follow-up commit.
+    Video is supplied via ``extra_args["video_path"]``, ``extra_args["video_paths"]``, or
+    ``multi_modal_data["video"]`` (path string or ``[T, 3, H, W]`` tensor).
 
     Requires ``AUDIOX_SRC`` (clone of https://github.com/ZeyueT/AudioX) and ``od_config.model``
     pointing at a directory containing ``config.json`` and ``model.ckpt``, or a ``model_index.json``
@@ -142,6 +146,17 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
             return ""
         return prompt
 
+    @staticmethod
+    def _ensure_text_video_prompts(task_norm: str | None, prompts: list[str]) -> None:
+        if task_norm not in _TEXT_VIDEO_TASKS:
+            return
+        for i, p in enumerate(prompts):
+            if not str(p).strip():
+                raise ValueError(
+                    f"audiox_task={task_norm!r} requires a non-empty text prompt for item {i}; "
+                    "use v2a/v2m for video-only generation."
+                )
+
     def _resolve_video_source(self, raw_prompt: Any, extra: dict[str, Any], batch_index: int) -> Any:
         if isinstance(raw_prompt, dict):
             mm = raw_prompt.get("multi_modal_data") or {}
@@ -164,7 +179,7 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
         target_fps: int,
         device: torch.device,
     ) -> list[torch.Tensor]:
-        if task_norm not in _VIDEO_ONLY_TASKS:
+        if task_norm not in _VIDEO_CONDITIONED_TASKS:
             n_frames = int(target_fps * user_seconds_total)
             empty = torch.zeros(n_frames, 3, 224, 224, device=device, dtype=torch.float32)
             return [empty for _ in raw_prompts]
@@ -196,13 +211,14 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
         if not prompts:
             raise ValueError("AudioXPipeline requires at least one prompt.")
 
-        neg: list[str] | None = None
-        if req.prompts and not all(isinstance(p, str) or p.get("negative_prompt") is None for p in req.prompts):
-            neg = ["" if isinstance(p, str) else (p.get("negative_prompt") or "") for p in req.prompts]
-
         sp = req.sampling_params
         task = sp.audiox_task or (sp.extra_args.get("audiox_task") if sp.extra_args else None)
         task_norm = self._normalize_task(task)
+        self._ensure_text_video_prompts(task_norm, prompts)
+
+        neg: list[str] | None = None
+        if req.prompts and not all(isinstance(p, str) or p.get("negative_prompt") is None for p in req.prompts):
+            neg = ["" if isinstance(p, str) else (p.get("negative_prompt") or "") for p in req.prompts]
 
         steps = sp.num_inference_steps if sp.num_inference_steps is not None else 100
         ex = sp.extra_args or {}
