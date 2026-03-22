@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 from collections.abc import Iterable
 from typing import Any, ClassVar
 
@@ -15,31 +14,15 @@ from torch import nn
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.utils import get_local_device
+from vllm_omni.diffusion.models.audiox._paths import AUDIOX_SRC_ENV, audiox_src_root, insert_audiox_repo_path
+from vllm_omni.diffusion.models.audiox.audio_io import coerce_audio_reference
 from vllm_omni.diffusion.models.audiox.video_io import coerce_video_source
 from vllm_omni.diffusion.models.interface import SupportAudioOutput
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 
-_AUDIOX_ENV_SRC = "AUDIOX_SRC"
-
 _VIDEO_ONLY_TASKS = frozenset({"v2a", "v2m"})
 _TEXT_VIDEO_TASKS = frozenset({"tv2a", "tv2m"})
 _VIDEO_CONDITIONED_TASKS = _VIDEO_ONLY_TASKS | _TEXT_VIDEO_TASKS
-
-
-def _audiox_repository_root() -> str:
-    root = os.environ.get(_AUDIOX_ENV_SRC, "").strip()
-    if not root:
-        raise RuntimeError(
-            f"Set {_AUDIOX_ENV_SRC} to the root of a clone of "
-            "https://github.com/ZeyueT/AudioX (directory that contains the `audiox` package)."
-        )
-    return os.path.abspath(root)
-
-
-def _ensure_audiox_on_path() -> None:
-    root = _audiox_repository_root()
-    if root not in sys.path:
-        sys.path.insert(0, root)
 
 
 def _resolve_model_paths(model_root: str) -> tuple[str, str, str | None]:
@@ -61,23 +44,62 @@ def _resolve_model_paths(model_root: str) -> tuple[str, str, str | None]:
     return cfg, ckpt, None
 
 
+def _conditioning_item(
+    *,
+    text: str,
+    video_tensor: torch.Tensor,
+    audio_tensor: torch.Tensor,
+    sync_features: torch.Tensor,
+    seconds_start: float,
+    seconds_model: float,
+) -> dict[str, Any]:
+    return {
+        "video_prompt": {
+            "video_tensors": video_tensor.unsqueeze(0),
+            "video_sync_frames": sync_features,
+        },
+        "text_prompt": text,
+        "audio_prompt": audio_tensor.unsqueeze(0),
+        "seconds_start": seconds_start,
+        "seconds_total": seconds_model,
+    }
+
+
+def _mm_path_lookup(
+    raw_prompt: Any,
+    extra: dict[str, Any],
+    batch_index: int,
+    *,
+    mm_key: str,
+    paths_key: str,
+    single_key: str,
+) -> Any:
+    if isinstance(raw_prompt, dict):
+        mm = raw_prompt.get("multi_modal_data") or {}
+        v = mm.get(mm_key)
+        if v is not None:
+            return v
+    paths = extra.get(paths_key)
+    if isinstance(paths, (list, tuple)) and batch_index < len(paths):
+        return paths[batch_index]
+    return extra.get(single_key)
+
+
 class AudioXPipeline(nn.Module, SupportAudioOutput):
     """AudioX conditional diffusion.
 
-    Tasks (``audiox_task`` or ``extra_args["audiox_task"]``):
+    Tasks (``audiox_task`` on sampling params):
 
-    - ``t2a`` / ``t2m``: text-to-audio / text-to-music — zero video and zero reference audio.
-    - ``v2a`` / ``v2m``: video-to-audio / video-to-music — real video, **empty** text (same as upstream
-      when only video is provided).
-    - ``tv2a`` / ``tv2m``: text + video — same video inputs as above, **non-empty** text per batch item;
-      MAF sees both modalities via the shared ``video_prompt`` / ``text_prompt`` conditioning dict.
+    - ``t2a`` / ``t2m``: text — zero video and zero reference audio.
+    - ``v2a`` / ``v2m``: video — empty text.
+    - ``tv2a`` / ``tv2m``: text + video — non-empty text per item.
 
-    Video is supplied via ``extra_args["video_path"]``, ``extra_args["video_paths"]``, or
-    ``multi_modal_data["video"]`` (path string or ``[T, 3, H, W]`` tensor).
+    Video: ``extra_args["video_path"]`` / ``["video_paths"]`` or ``multi_modal_data["video"]``.
 
-    Requires ``AUDIOX_SRC`` (clone of https://github.com/ZeyueT/AudioX) and ``od_config.model``
-    pointing at a directory containing ``config.json`` and ``model.ckpt``, or a ``model_index.json``
-    with ``config``, ``checkpoint``, and optional ``pretransform_checkpoint`` paths.
+    Reference audio: ``extra_args["audio_path"]`` / ``["audio_paths"]``, ``audiox_audio_path`` on sampling
+    params, or ``OmniDiffusionConfig.audiox_reference_audio_path`` (CLI ``--audiox-reference-audio-path``).
+
+    Requires ``AUDIOX_SRC`` and ``od_config.model`` (``config.json`` + ``model.ckpt`` or ``model_index.json``).
     """
 
     support_audio_output: ClassVar[bool] = True
@@ -105,7 +127,8 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
         with open(config_path, encoding="utf-8") as f:
             self._model_config: dict[str, Any] = json.load(f)
 
-        _ensure_audiox_on_path()
+        audiox_src_root()
+        insert_audiox_repo_path()
         try:
             from audiox.inference.generation import generate_diffusion_cond
             from audiox.models.factory import create_model_from_config
@@ -113,7 +136,7 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
             from audiox.training.utils import copy_state_dict
         except ImportError as e:
             raise RuntimeError(
-                f"Failed to import AudioX Python package (is {_AUDIOX_ENV_SRC} correct and is AudioX installed?)."
+                f"Failed to import AudioX Python package (is {AUDIOX_SRC_ENV} correct and is AudioX installed?)."
             ) from e
 
         self._generate_diffusion_cond = generate_diffusion_cond
@@ -157,16 +180,48 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
                     "use v2a/v2m for video-only generation."
                 )
 
-    def _resolve_video_source(self, raw_prompt: Any, extra: dict[str, Any], batch_index: int) -> Any:
-        if isinstance(raw_prompt, dict):
-            mm = raw_prompt.get("multi_modal_data") or {}
-            v = mm.get("video")
-            if v is not None:
-                return v
-        paths = extra.get("video_paths")
-        if isinstance(paths, (list, tuple)) and batch_index < len(paths):
-            return paths[batch_index]
-        return extra.get("video_path")
+    def _resolve_audio_source(self, raw_prompt: Any, extra: dict[str, Any], sp: Any, batch_index: int) -> Any:
+        src = _mm_path_lookup(
+            raw_prompt, extra, batch_index, mm_key="audio", paths_key="audio_paths", single_key="audio_path"
+        )
+        if src is not None:
+            return src
+        ap = getattr(sp, "audiox_audio_path", None)
+        if ap:
+            return ap
+        return self.od_config.audiox_reference_audio_path
+
+    def _audio_prompt_tensors(
+        self,
+        *,
+        raw_prompts: list[Any],
+        extra: dict[str, Any],
+        sp: Any,
+        seconds_start: float,
+        user_seconds_total: float,
+        sample_rate: int,
+        device: torch.device,
+    ) -> list[torch.Tensor]:
+        out: list[torch.Tensor] = []
+        target_len = int(sample_rate * user_seconds_total)
+        for i, _raw in enumerate(raw_prompts):
+            src = self._resolve_audio_source(_raw, extra, sp, i)
+            if src is None:
+                out.append(torch.zeros(2, target_len, device=device, dtype=torch.float32))
+                continue
+            try:
+                out.append(
+                    coerce_audio_reference(
+                        src,
+                        model_sample_rate=sample_rate,
+                        seconds_start=seconds_start,
+                        seconds_total=user_seconds_total,
+                        device=device,
+                    )
+                )
+            except (OSError, TypeError, ValueError) as e:
+                raise ValueError(f"Failed to load AudioX reference audio for batch item {i}: {e}") from e
+        return out
 
     def _video_feature_tensors(
         self,
@@ -186,7 +241,9 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
 
         tensors: list[torch.Tensor] = []
         for i, _raw in enumerate(raw_prompts):
-            src = self._resolve_video_source(_raw, extra, i)
+            src = _mm_path_lookup(
+                _raw, extra, i, mm_key="video", paths_key="video_paths", single_key="video_path"
+            )
             if src is None:
                 raise ValueError(
                     f"audiox_task={task_norm!r} requires video input: set extra_args['video_path'], "
@@ -212,8 +269,7 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
             raise ValueError("AudioXPipeline requires at least one prompt.")
 
         sp = req.sampling_params
-        task = sp.audiox_task or (sp.extra_args.get("audiox_task") if sp.extra_args else None)
-        task_norm = self._normalize_task(task)
+        task_norm = self._normalize_task(sp.audiox_task)
         self._ensure_text_video_prompts(task_norm, prompts)
 
         neg: list[str] | None = None
@@ -228,8 +284,8 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
             guidance_scale = float(ex.get("cfg_scale", 6.0))
         batch_size = len(prompts)
 
-        seconds_start = float(sp.extra_args.get("seconds_start", 0.0)) if sp.extra_args else 0.0
-        user_seconds_total = sp.extra_args.get("seconds_total") if sp.extra_args else None
+        seconds_start = float(ex.get("seconds_start", 0.0))
+        user_seconds_total = ex.get("seconds_total")
         if user_seconds_total is None:
             user_seconds_total = self._sample_size / self._sample_rate
         user_seconds_total = float(user_seconds_total)
@@ -246,7 +302,16 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
         sample_rate = self._sample_rate
 
         sync_features = torch.zeros(1, 240, 768, device=device, dtype=torch.float32)
-        audio_prompt = torch.zeros(2, int(sample_rate * user_seconds_total), device=device, dtype=torch.float32)
+
+        audio_prompt_list = self._audio_prompt_tensors(
+            raw_prompts=list(req.prompts),
+            extra=ex,
+            sp=sp,
+            seconds_start=seconds_start,
+            user_seconds_total=user_seconds_total,
+            sample_rate=sample_rate,
+            device=device,
+        )
 
         video_tensors_list = self._video_feature_tensors(
             task_norm=task_norm,
@@ -260,38 +325,30 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
 
         conditioning: list[dict[str, Any]] = []
         for i, prompt in enumerate(prompts):
-            text = self._text_for_task(task_norm, prompt)
-            vt = video_tensors_list[i]
             conditioning.append(
-                {
-                    "video_prompt": {
-                        "video_tensors": vt.unsqueeze(0),
-                        "video_sync_frames": sync_features,
-                    },
-                    "text_prompt": text,
-                    "audio_prompt": audio_prompt.unsqueeze(0),
-                    "seconds_start": seconds_start,
-                    "seconds_total": seconds_model,
-                }
+                _conditioning_item(
+                    text=self._text_for_task(task_norm, prompt),
+                    video_tensor=video_tensors_list[i],
+                    audio_tensor=audio_prompt_list[i],
+                    sync_features=sync_features,
+                    seconds_start=seconds_start,
+                    seconds_model=seconds_model,
+                )
             )
 
         negative_conditioning: list[dict[str, Any]] | None = None
         if neg is not None and guidance_scale > 1.0:
-            negative_conditioning = []
-            for i, nprompt in enumerate(neg):
-                vt = video_tensors_list[i]
-                negative_conditioning.append(
-                    {
-                        "video_prompt": {
-                            "video_tensors": vt.unsqueeze(0),
-                            "video_sync_frames": sync_features,
-                        },
-                        "text_prompt": nprompt,
-                        "audio_prompt": audio_prompt.unsqueeze(0),
-                        "seconds_start": seconds_start,
-                        "seconds_total": seconds_model,
-                    }
+            negative_conditioning = [
+                _conditioning_item(
+                    text=nprompt,
+                    video_tensor=video_tensors_list[i],
+                    audio_tensor=audio_prompt_list[i],
+                    sync_features=sync_features,
+                    seconds_start=seconds_start,
+                    seconds_model=seconds_model,
                 )
+                for i, nprompt in enumerate(neg)
+            ]
 
         if self._model_type != "diffusion_cond":
             raise NotImplementedError(f"AudioXPipeline only supports diffusion_cond for now, got {self._model_type}")
@@ -315,4 +372,4 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
             scale_phi=cfg_rescale,
         )
 
-        return DiffusionOutput(output=audio, custom_output={"audiox_task": task_norm or task})
+        return DiffusionOutput(output=audio, custom_output={"audiox_task": task_norm})

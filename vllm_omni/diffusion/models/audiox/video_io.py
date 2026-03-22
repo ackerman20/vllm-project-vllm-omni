@@ -51,12 +51,9 @@ def tensor_to_audiox_video(frames: torch.Tensor, *, duration: float, target_fps:
 
 def read_audiox_video_from_path(path: str, *, seek_time: float, duration: float, target_fps: int) -> torch.Tensor:
     """Load video from disk; matches AudioX ``read_video`` (requires ``decord``)."""
-    import os
-    import sys
+    from vllm_omni.diffusion.models.audiox._paths import insert_audiox_repo_path
 
-    audiox_src = os.environ.get("AUDIOX_SRC", "").strip()
-    if audiox_src and audiox_src not in sys.path:
-        sys.path.insert(0, audiox_src)
+    insert_audiox_repo_path()
     from audiox.data.utils import read_video
 
     return read_video(path, seek_time=seek_time, duration=duration, target_fps=target_fps)
