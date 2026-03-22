@@ -2414,6 +2414,7 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
         _calibration_file = None
         if _calibration_base is not None:
             from vllm_omni.diffusion.distributed.parallel_state import get_tp_rank
+
             _calibration_file = f"{_calibration_base}.{get_tp_rank()}"
         _cal_prev_mod = None
         _cal_prev_pred = None
