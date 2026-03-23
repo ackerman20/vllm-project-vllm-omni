@@ -67,10 +67,7 @@ The following table shows which models are currently supported by parallelism me
 
 | Model | Model Identifier | Ulysses-SP | Ring-Attention | Tensor-Parallel | HSDP | VAE-Patch-Parallel |
 |-------|------------------|:----------:|:--------------:|:---------------:|:----:|:------------------:|
-| **AudioX** | `HKUSTAudio/AudioX-MAF-MMDiT` | 🚧 | 🚧 | 🚧 | 🚧 | 🚧 |
-
-!!! note "AudioX parallelism"
-    🚧 means **work in progress**: each parallelism mode is being validated **one by one** for `AudioXPipeline`. After testing, cells will be updated to ✅ or ❌ as appropriate.
+| **AudioX** | `HKUSTAudio/AudioX-MAF-MMDiT` | ❌ | ❌ | ❌ | ❌ | ❌ |
 
 ### Tensor Parallelism
 
