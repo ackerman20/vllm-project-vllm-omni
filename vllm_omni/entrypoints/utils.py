@@ -19,15 +19,6 @@ PROJECT_ROOT = Path(__file__).parent.parent.parent
 logger = init_logger(__name__)
 
 
-def _get_enable_expert_parallel_override(parallel_config: Any) -> bool | None:
-    """Extract only the EP toggle from caller-provided parallel_config."""
-    if parallel_config is None:
-        return None
-    if isinstance(parallel_config, dict):
-        return parallel_config.get("enable_expert_parallel")
-    return getattr(parallel_config, "enable_expert_parallel", None)
-
-
 def inject_omni_kv_config(stage: Any, omni_conn_cfg: dict[str, Any], omni_from: str, omni_to: str) -> None:
     """Inject connector configuration into stage engine arguments."""
     # Prepare omni_kv_config dict
@@ -284,7 +275,6 @@ def load_stage_configs_from_yaml(config_path: str, base_engine_args: dict | None
     """
     if base_engine_args is None:
         base_engine_args = {}
-    override_enable_ep = _get_enable_expert_parallel_override(base_engine_args.get("parallel_config"))
     config_data = load_yaml_config(config_path)
     stage_args = config_data.stage_args
     global_async_chunk = config_data.get("async_chunk", False)
@@ -296,11 +286,6 @@ def load_stage_configs_from_yaml(config_path: str, base_engine_args: dict | None
         # Update base_engine_args with stage-specific engine_args if they exist
         if hasattr(stage_arg, "engine_args") and stage_arg.engine_args is not None:
             base_engine_args_tmp = create_config(merge_configs(base_engine_args_tmp, stage_arg.engine_args))
-        # Only let the caller override the EP toggle itself. Keep the rest of
-        # the parallel topology from the stage yaml so TP/SP/CFG settings and
-        # runtime.devices remain consistent.
-        if override_enable_ep is not None and hasattr(base_engine_args_tmp, "parallel_config"):
-            base_engine_args_tmp.parallel_config.enable_expert_parallel = override_enable_ep
         stage_type = getattr(stage_arg, "stage_type", "llm")
         if hasattr(stage_arg, "runtime") and stage_arg.runtime is not None and stage_type != "diffusion":
             base_engine_args_tmp.async_chunk = global_async_chunk

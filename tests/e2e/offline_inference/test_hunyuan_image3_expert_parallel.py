@@ -2,14 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 """
-System test for Expert Parallel (EP).
+Offline validation for HunyuanImage3 expert parallel.
 
-Tests verify that EP inference produces correct outputs compared to baseline.
+This test compares baseline vs EP inference for the HunyuanImage3 DiT path.
 """
 
 import gc
 import os
 import time
+from pathlib import Path
 from typing import NamedTuple
 
 import numpy as np
@@ -20,26 +21,26 @@ from PIL import Image
 
 from tests.utils import hardware_test
 from vllm_omni import Omni
-from vllm_omni.diffusion.data import DiffusionParallelConfig
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.platforms import current_omni_platform
 
-# Test configuration
-MODELS = [os.getenv("VLLM_OMNI_TEST_MODEL", "tencent/HunyuanImage-3.0")]
+MODELS = ["tencent/HunyuanImage-3.0"]
 PROMPT = "A brown and white dog is running on the grass"
 DEFAULT_HEIGHT = 1024
 DEFAULT_WIDTH = 1024
 DEFAULT_SEED = 1234
 DEFAULT_STEPS = 50
-DEFAULT_GUIDANCE_SCALE = float(os.getenv("VLLM_OMNI_TEST_GUIDANCE_SCALE", "0.0"))
+DEFAULT_GUIDANCE_SCALE = 0.0
 COS_SIM_MEAN_THRESHOLD = 1e-2
 COS_SIM_MAX_THRESHOLD = 1e-2
 MSE_THRESHOLD = 1e-2
 DIFF_MEAN_THRESHOLD = 5e-2
 DIFF_MAX_THRESHOLD = 1
-TOTAL_CARD_NUM = int(os.getenv("VLLM_OMNI_TEST_TOTAL_CARDS", "8"))
-STAGE_CONFIGS_PATH = os.getenv("VLLM_OMNI_TEST_STAGE_CONFIG")
-TEST_GPU_ARCH = os.getenv("VLLM_OMNI_TEST_GPU_ARCH", "H100")
+TOTAL_CARD_NUM = 4
+TEST_GPU_ARCH = "H100"
+STAGE_CONFIGS_DIR = Path(__file__).parent.parent / "stage_configs"
+BASELINE_STAGE_CONFIG = str(STAGE_CONFIGS_DIR / "hunyuan_image3_moe_dit_ci.yaml")
+EP_STAGE_CONFIG = str(STAGE_CONFIGS_DIR / "hunyuan_image3_moe_dit_ep_ci.yaml")
 
 
 class InferenceResult(NamedTuple):
@@ -81,8 +82,7 @@ def _diff_metrics(a: Image.Image, b: Image.Image) -> tuple[float, float, float, 
 
 def _run_inference(
     model_name: str,
-    tensor_parallel_size: int,
-    enable_expert_parallel: bool,
+    stage_configs_path: str,
     guidance_scale: float = DEFAULT_GUIDANCE_SCALE,
     height: int = DEFAULT_HEIGHT,
     width: int = DEFAULT_WIDTH,
@@ -94,17 +94,10 @@ def _run_inference(
     Args:
         warmup: If True, run one warmup iteration before the timed run.
     """
-    parallel_config = DiffusionParallelConfig(
-        tensor_parallel_size=tensor_parallel_size,
-        enable_expert_parallel=enable_expert_parallel,
+    omni = Omni(
+        model=model_name,
+        stage_configs_path=stage_configs_path,
     )
-    omni_kwargs = {
-        "model": model_name,
-        "parallel_config": parallel_config,
-    }
-    if STAGE_CONFIGS_PATH:
-        omni_kwargs["stage_configs_path"] = STAGE_CONFIGS_PATH
-    omni = Omni(**omni_kwargs)
 
     try:
         # Warmup run (not timed)
@@ -145,9 +138,8 @@ def _run_inference(
         _cleanup_distributed()
 
 
-# EP configurations: (tensor_parallel_size, enable_ep, height, width, is_perf_test)
 EP_TEST_CONFIG = [
-    (TOTAL_CARD_NUM, True, DEFAULT_HEIGHT, DEFAULT_WIDTH, True),
+    (DEFAULT_HEIGHT, DEFAULT_WIDTH, True),
 ]
 
 
@@ -156,7 +148,7 @@ EP_TEST_CONFIG = [
 @pytest.mark.parallel
 @hardware_test(res={"cuda": TEST_GPU_ARCH}, num_cards={"cuda": TOTAL_CARD_NUM})
 @pytest.mark.parametrize("model_name", MODELS)
-def test_ep(model_name):
+def test_hunyuan_image3_expert_parallel(model_name):
     baseline_cache: dict[str, InferenceResult] = {}
     results: list[dict] = []
     # baseline_key = PROMPT + "_" + str(DEFAULT_HEIGHT) + "*" + str(DEFAULT_WIDTH) + "_" + str(DEFAULT_SEED) + "_" + str(DEFAULT_STEPS)
@@ -169,14 +161,14 @@ def test_ep(model_name):
     device_count = current_omni_platform.get_device_count()
 
     print("\n" + "=" * 90)
-    print(f"Sequence Parallel Test - Model: {model_name}")
+    print(f"HunyuanImage3 Expert Parallel Test - Model: {model_name}")
     print(f"Available GPUs: {device_count}")
     print(f"Configured test GPUs: {TOTAL_CARD_NUM}")
-    if STAGE_CONFIGS_PATH:
-        print(f"Stage config: {STAGE_CONFIGS_PATH}")
+    print(f"Baseline stage config: {BASELINE_STAGE_CONFIG}")
+    print(f"EP stage config: {EP_STAGE_CONFIG}")
     print("=" * 90)
 
-    for tensor_parallel_size, enable_ep, height, width, is_perf_test in EP_TEST_CONFIG:
+    for height, width, is_perf_test in EP_TEST_CONFIG:
         cache_key = PROMPT + "_" + str(height) + "*" + str(width) + "_" + str(DEFAULT_SEED) + "_" + str(DEFAULT_STEPS)
         if cache_key not in baseline_cache:
             print(
@@ -184,8 +176,7 @@ def test_ep(model_name):
             )
             baseline = _run_inference(
                 model_name=model_name,
-                tensor_parallel_size=TOTAL_CARD_NUM,
-                enable_expert_parallel=False,
+                stage_configs_path=BASELINE_STAGE_CONFIG,
                 warmup=True,
             )
             assert len(baseline.images) == 1
@@ -194,11 +185,10 @@ def test_ep(model_name):
         else:
             baseline = baseline_cache[cache_key]
 
-        print(f"\n--- Running test: {{ enable_ep: {enable_ep} }} ---")
+        print("\n--- Running test: { enable_ep: True } ---")
         infer_result = _run_inference(
             model_name=model_name,
-            tensor_parallel_size=tensor_parallel_size,
-            enable_expert_parallel=enable_ep,
+            stage_configs_path=EP_STAGE_CONFIG,
             warmup=is_perf_test,
         )
         assert len(infer_result.images) == 1
@@ -208,7 +198,7 @@ def test_ep(model_name):
         # Build result entry
         result = {
             "prompt": PROMPT,
-            "enable_ep": enable_ep,
+            "enable_ep": True,
             "height": height,
             "width": width,
             "baseline_ms": baseline.elapsed_ms,
@@ -227,25 +217,24 @@ def test_ep(model_name):
             speedup = baseline.elapsed_ms / infer_result.elapsed_ms if infer_result.elapsed_ms > 0 else 0
             result["speedup"] = speedup
             print(
-                f"[enable_ep: {enable_ep}] {tensor_parallel_size} GPUs | "
+                f"[enable_ep: True] {TOTAL_CARD_NUM} GPUs | "
                 f"baseline: {baseline.elapsed_ms:.0f}ms, ep: {infer_result.elapsed_ms:.0f}ms, "
                 f"speedup: {speedup:.2f}x"
             )
         else:
-            print(
-                f"[enable_ep: {enable_ep}] {tensor_parallel_size} GPUs | ep: {infer_result.elapsed_ms:.0f}ms (correctness only)"
-            )
+            print(f"[enable_ep: True] {TOTAL_CARD_NUM} GPUs | ep: {infer_result.elapsed_ms:.0f}ms (correctness only)")
 
         print(
-            f"[enable_ep: {enable_ep}] diff: [mean={mean_diff:.6e}, max={max_diff:.6e}], cos_sim: [mean={cos_sim_mean:.6e}, max={cos_sim_max:.6e}], mse: {mse:.6e}"
+            f"[enable_ep: True] diff: [mean={mean_diff:.6e}, max={max_diff:.6e}], cos_sim: [mean={cos_sim_mean:.6e}, max={cos_sim_max:.6e}], mse: {mse:.6e}"
         )
         assert mean_diff <= DIFF_MEAN_THRESHOLD and max_diff <= DIFF_MAX_THRESHOLD, (
-            f"[enable_ep: {enable_ep}] output differs from baseline: mean={mean_diff:.6e}, max={max_diff:.6e}"
+            f"[enable_ep: True] output differs from baseline: mean={mean_diff:.6e}, max={max_diff:.6e}"
         )
 
     print("\n" + "=" * 90)
     print("SUMMARY")
     print("=" * 90)
+
     print(f"{'Mode':<15} {'GPUs':<6} {'Size':<10} {'Baseline':<12} {'EP':<12} {'Speedup':<10} {'Status'}")
     print("-" * 90)
     for r in results:
