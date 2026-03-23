@@ -5,7 +5,10 @@ import pytest
 import torch
 import torch.nn as nn
 
-from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
+from vllm_omni.diffusion.model_loader.diffusers_loader import (
+    DiffusersPipelineLoader,
+    _pytorch_checkpoint_weights_iterator,
+)
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -71,3 +74,13 @@ def test_empty_source_prefix_keeps_full_model_strict_check():
 
     with pytest.raises(ValueError, match="vae.weight"):
         loader.load_weights(model)
+
+
+def test_pytorch_checkpoint_weights_iterator_unwraps_state_dict(tmp_path):
+    linear = nn.Linear(2, 3)
+    ckpt = tmp_path / "shard.ckpt"
+    torch.save({"state_dict": linear.state_dict(), "epoch": 1}, ckpt)
+    items = list(_pytorch_checkpoint_weights_iterator([str(ckpt)]))
+    by_name = dict(items)
+    assert set(by_name) == {"weight", "bias"}
+    assert by_name["weight"].shape == (3, 2)

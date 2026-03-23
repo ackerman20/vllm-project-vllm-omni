@@ -11,8 +11,10 @@ from typing import Any, ClassVar
 
 import torch
 from torch import nn
+from vllm.model_executor.models.utils import AutoWeightsLoader
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.models.audiox.patch import (
     patch_audio_autoencoder_empty_features,
@@ -146,7 +148,7 @@ def _mm_path_lookup(
 
 
 class AudioXPipeline(nn.Module, SupportAudioOutput):
-    """AudioX conditional diffusion (registry pipeline; weights applied in ``load_weights``).
+    """AudioX conditional diffusion (registry pipeline; weights via ``weights_sources`` + ``load_weights``).
 
     Tasks (``audiox_task`` on sampling params):
 
@@ -212,10 +214,31 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
         patch_k_diffusion_sample_dpmpp_3m_sde()
         self._generate_diffusion_cond = generate_diffusion_cond
         self._model = create_model_from_config(self._model_config)
-        self._main_ckpt_path = ckpt_path
-        self._pretransform_ckpt_path = pretransform_path
 
-        self.weights_sources: tuple = ()
+        rev = getattr(od_config, "revision", None)
+        ckpt_name = os.path.basename(ckpt_path)
+        sources: list[DiffusersPipelineLoader.ComponentSource] = [
+            DiffusersPipelineLoader.ComponentSource(
+                model_or_path=od_config.model,
+                subfolder=None,
+                revision=rev,
+                prefix="_model.",
+                fall_back_to_pt=True,
+                allow_patterns_overrides=[ckpt_name],
+            ),
+        ]
+        if pretransform_path is not None and getattr(self._model, "pretransform", None) is not None:
+            sources.append(
+                DiffusersPipelineLoader.ComponentSource(
+                    model_or_path=od_config.model,
+                    subfolder=None,
+                    revision=rev,
+                    prefix="_model.pretransform.",
+                    fall_back_to_pt=True,
+                    allow_patterns_overrides=[os.path.basename(pretransform_path)],
+                ),
+            )
+        self.weights_sources = sources
         sample_rate = int(self._model_config.get("sample_rate", 48000))
         sample_size = int(self._model_config.get("sample_size", sample_rate * 10))
         ac_samples = _audio_conditioning_input_samples(self._model_config)
@@ -227,19 +250,9 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
         self._audio_conditioning_samples = audio_conditioning_samples
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        """Load AudioX checkpoint(s); called by ``DiffusersPipelineLoader`` after ``__init__``.
-
-        ``weights`` is usually empty (no ``weights_sources`` shards). Monolithic checkpoints use
-        ``torch.load`` / ``state_dict`` via ``load_ckpt_state_dict`` + ``copy_state_dict``.
-        """
-        del weights
-        from vllm_omni.diffusion.models.audiox.models.utils import copy_state_dict, load_ckpt_state_dict
-
-        copy_state_dict(self._model, load_ckpt_state_dict(self._main_ckpt_path))
-        if self._pretransform_ckpt_path is not None and getattr(self._model, "pretransform", None) is not None:
-            self._model.pretransform.load_state_dict(
-                load_ckpt_state_dict(self._pretransform_ckpt_path), strict=False
-            )
+        """Load AudioX checkpoint shards from ``weights`` (from ``DiffusersPipelineLoader.get_all_weights``)."""
+        loader = AutoWeightsLoader(self)
+        loader.load_weights(weights)
 
         # Upstream AudioX inference is effectively float32 (e.g. T5 ``proj_out(embeddings.float())``).
         self._model.to(torch.float32)
@@ -251,6 +264,9 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
         )
         self._model.eval().requires_grad_(False)
 
+        # ``AutoWeightsLoader`` only reports tensors present in the iterator; ``DiffusersPipelineLoader``
+        # strict check expects every parameter/buffer under ``weights_sources`` prefixes. Treat init
+        # defaults as satisfying coverage (same as the pre-shard ``copy_state_dict`` path).
         names = {n for n, _ in self.named_parameters()}
         names.update(n for n, _ in self.named_buffers())
         return names

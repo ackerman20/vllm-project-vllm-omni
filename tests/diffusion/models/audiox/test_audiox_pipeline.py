@@ -323,29 +323,25 @@ def test_omni_diffusion_sampling_params_has_audiox_fields():
 def test_audiox_pipeline_init_promotes_inner_model_to_float32(tmp_path, monkeypatch):
     """Regression: full ``model.to(torch.float32)`` so MAF / T5 paths do not mix bf16 vs fp32."""
     import vllm_omni.diffusion.models.audiox.models.factory as audiox_factory
-    import vllm_omni.diffusion.models.audiox.models.utils as audiox_model_utils
 
     monkeypatch.setattr(
         audiox_factory,
         "create_model_from_config",
         lambda _cfg: torch.nn.Linear(2, 2, dtype=torch.bfloat16),
     )
-    monkeypatch.setattr(audiox_model_utils, "load_ckpt_state_dict", lambda _path: {})
-    monkeypatch.setattr(
-        audiox_model_utils,
-        "copy_state_dict",
-        lambda _model, _state_dict: None,
-    )
 
     (tmp_path / "config.json").write_text("{}", encoding="utf-8")
-    (tmp_path / "model.ckpt").write_bytes(b"")
+    ref = torch.nn.Linear(2, 2, dtype=torch.bfloat16)
+    torch.save({"state_dict": ref.state_dict()}, tmp_path / "model.ckpt")
 
     from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.audiox.models.utils import load_ckpt_state_dict
     from vllm_omni.diffusion.models.audiox.pipeline_audiox import AudioXPipeline
 
     cfg = OmniDiffusionConfig(model=str(tmp_path), model_class_name="AudioXPipeline")
     pipe = AudioXPipeline(od_config=cfg)
-    pipe.load_weights(iter(()))
+    sd = load_ckpt_state_dict(str(tmp_path / "model.ckpt"))
+    pipe.load_weights((f"_model.{k}", v) for k, v in sd.items())
 
     assert pipe._conditioning_dtype() == torch.float32
     assert all(p.dtype == torch.float32 for p in pipe._model.parameters())
