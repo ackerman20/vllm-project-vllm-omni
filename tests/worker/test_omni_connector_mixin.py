@@ -928,6 +928,76 @@ class TestAsyncPayloadLifecycle(unittest.TestCase):
 
         host.shutdown_omni_connectors()
 
+    def test_non_ar_recv_does_not_overwrite_unconsumed_staged_chunk(self):
+        host = MixinHost()
+        host.init_omni_connectors(
+            vllm_config=None,
+            model_config=_make_model_config(stage_id=2, async_chunk=True, worker_type="gen"),
+        )
+        host._omni_connector = MagicMock()
+        host._stage_id = 2
+        host._async_chunk = True
+        host._model_mode = "gen"
+        host._request_ids_mapping["r1"] = "ext-r1"
+        host._get_req_chunk["r1"] = 1
+        host._local_stage_payload_cache["r1"] = {
+            "code_predictor_codes": [1, 2, 3],
+            "left_context_size": 0,
+            "finished": torch.tensor(False),
+        }
+
+        made_progress = host._poll_single_request("r1")
+
+        self.assertFalse(made_progress)
+        host._omni_connector.get.assert_not_called()
+        self.assertEqual(host._get_req_chunk["r1"], 1)
+
+        host.shutdown_omni_connectors()
+
+    def test_non_ar_recv_waits_for_scheduler_handoff_before_fetching_next_chunk(self):
+        host = MixinHost()
+        host.init_omni_connectors(
+            vllm_config=None,
+            model_config=_make_model_config(stage_id=2, async_chunk=True, worker_type="gen"),
+        )
+        host._omni_connector = MagicMock()
+        host._stage_id = 2
+        host._async_chunk = True
+        host._model_mode = "gen"
+        host._request_ids_mapping["r1"] = "ext-r1"
+        host._get_req_chunk["r1"] = 1
+        host._local_request_metadata["r1"] = {
+            "code_predictor_codes": [10, 11, 12],
+            "left_context_size": 0,
+        }
+        host._finished_load_reqs.add("r1")
+
+        made_progress = host._poll_single_request("r1")
+
+        self.assertFalse(made_progress)
+        host._omni_connector.get.assert_not_called()
+        self.assertEqual(host._get_req_chunk["r1"], 1)
+
+        output = host.get_omni_connector_output()
+        self.assertEqual(output.request_metadata["r1"]["code_predictor_codes"], [10, 11, 12])
+        self.assertEqual(output.chunk_ready_req_ids, {"r1"})
+
+        host._omni_connector.get.return_value = (
+            {
+                "code_predictor_codes": [20, 21, 22],
+                "left_context_size": 0,
+                "finished": torch.tensor(False),
+            },
+            1,
+        )
+        made_progress = host._poll_single_request("r1")
+
+        self.assertTrue(made_progress)
+        host._omni_connector.get.assert_called_once()
+        self.assertEqual(host._get_req_chunk["r1"], 2)
+
+        host.shutdown_omni_connectors()
+
 
 class TestRankAwareKVRouting(unittest.TestCase):
     def _make_host(self, *, from_tp: int, to_tp: int, local_rank: int) -> MixinHost:

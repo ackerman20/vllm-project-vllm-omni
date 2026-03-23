@@ -418,7 +418,9 @@ class OmniGPUModelRunner(GPUModelRunner):
                 elif not isinstance(initial_model_buffer, dict):
                     initial_model_buffer = self._resolve_initial_model_buffer(initial_model_buffer)
                 if initial_model_buffer:
-                    self.model_intermediate_buffer[req_id] = dict(initial_model_buffer)
+                    existing_model_buffer = self.model_intermediate_buffer.setdefault(req_id, {})
+                    for key, value in dict(initial_model_buffer).items():
+                        existing_model_buffer.setdefault(key, value)
             except Exception as e:
                 logger.error(f"Error storing initial model buffer: {e}")
 

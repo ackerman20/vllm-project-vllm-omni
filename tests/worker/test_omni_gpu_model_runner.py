@@ -358,6 +358,39 @@ def test_update_states_seeds_initial_model_buffer(monkeypatch):
     assert runner.input_batch.req_ids == ["r1"]
 
 
+def test_update_states_preserves_existing_model_buffer_when_seeding_initial_buffer(monkeypatch):
+    import vllm_omni.worker.gpu_model_runner as mod
+
+    monkeypatch.setattr(mod, "get_pp_group", lambda: SimpleNamespace(is_last_rank=True))
+
+    runner = _make_runner_for_update_states(())
+    runner._get_valid_sampled_token_count = lambda: []
+    runner.model_intermediate_buffer["r1"] = {
+        "thinker_prefill_embeddings": torch.tensor([1.0]),
+        "thinker_hidden_states": torch.tensor([2.0]),
+    }
+    new_req = SimpleNamespace(
+        req_id="r1",
+        prompt_token_ids=[101],
+        prompt_embeds=None,
+        mm_features=None,
+        sampling_params=None,
+        pooling_params=None,
+        block_ids=([0],),
+        num_computed_tokens=0,
+        lora_request=None,
+        initial_model_buffer={"global_request_id": ["g1"]},
+    )
+    scheduler_output = _make_scheduler_output()
+    scheduler_output.scheduled_new_reqs = [new_req]
+
+    OmniGPUModelRunner._update_states(runner, scheduler_output)
+
+    assert torch.equal(runner.model_intermediate_buffer["r1"]["thinker_prefill_embeddings"], torch.tensor([1.0]))
+    assert torch.equal(runner.model_intermediate_buffer["r1"]["thinker_hidden_states"], torch.tensor([2.0]))
+    assert runner.model_intermediate_buffer["r1"]["global_request_id"] == ["g1"]
+
+
 def test_sync_local_stage_payloads_merges_without_scheduler_relay():
     runner = _make_runner(req_ids=("r1",), hidden_size=4)
     runner._local_stage_payload_cache = {
