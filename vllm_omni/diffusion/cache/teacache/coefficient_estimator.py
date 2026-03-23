@@ -60,7 +60,7 @@ class BagelAdapter:
         od_config.model_class_name = "BagelPipeline"
 
         pipeline = BagelPipeline(od_config=od_config)
-        loader = DiffusersPipelineLoader(LoadConfig())
+        loader = DiffusersPipelineLoader(LoadConfig(), od_config=od_config)
         loader.load_weights(pipeline)
         pipeline.to(device)
         return pipeline
