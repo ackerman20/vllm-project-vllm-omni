@@ -20,7 +20,7 @@ The `async_chunk` feature enables asynchronous, chunked processing of data acros
 For qwen3-omni:
 - **Thinker → Talker**: Per decode step (typically chunk_size=1)
 - **Talker → Code2Wav**: Accumulated to `codec_chunk_frames` (default=25) before sending. During the initial phase, a dynamic initial chunk size (IC) is automatically selected based on server load to reduce TTFA. Use the per-request `initial_codec_chunk_frames` API field to override.
-- **Code2Wav**: Streaming decode with code2wav chunk_size
+- **Code2Wav**: Streaming decode with the same code2wav chunk size; left context is configurable via `codec_left_context_frames`.
 
 With `async_chunk`:
 - Stages can start processing as soon as chunks are available
