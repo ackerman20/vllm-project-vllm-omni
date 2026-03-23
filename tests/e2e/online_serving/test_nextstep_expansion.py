@@ -1,5 +1,8 @@
 """
-Online serving E2E for NextStep-1.1 text-to-image (tensor parallel, VAE slicing/tiling).
+Online serving E2E for NextStep-1.1 text-to-image (tensor parallel).
+
+NextStep's VAE does not implement diffusers-style use_slicing / use_tiling in decode();
+passing --vae-use-slicing or --vae-use-tiling would not exercise a real optimization path.
 """
 
 import os
@@ -23,7 +26,7 @@ _DEFAULT_MODEL = "stepfun-ai/NextStep-1.1"
 
 
 def _get_diffusion_feature_cases(model: str):
-    """Single lightweight server config for an "other model" (RFC #1832)."""
+    """Single lightweight online config: TP=2 + explicit NextStep pipeline class."""
     return [
         pytest.param(
             OmniServerParams(
@@ -31,8 +34,6 @@ def _get_diffusion_feature_cases(model: str):
                 server_args=[
                     "--tensor-parallel-size",
                     "2",
-                    "--vae-use-slicing",
-                    "--vae-use-tiling",
                     "--model-class-name",
                     "NextStep11Pipeline",
                 ],
