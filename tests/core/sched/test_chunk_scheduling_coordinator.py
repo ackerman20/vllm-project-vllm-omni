@@ -595,5 +595,91 @@ class TestTimeoutDetection(unittest.TestCase):
         self.assertEqual(len(waiting), 0)
 
 
+class TestOverflowPreemption(unittest.TestCase):
+    """Tests for P1-1: overflow requests must get WAITING status.
+
+    Overflow happens when multiple WAITING_FOR_CHUNK requests in
+    ``_waiting_for_chunk_running`` receive their chunk in the same cycle.
+    ``_process_chunk_queue`` restores them to RUNNING (``continue``
+    path) while RUNNING requests without chunks are moved out.  If the
+    net result exceeds ``scheduler_max_num_seqs``, the tail is pushed
+    to ``waiting_queue`` and must have status == WAITING.
+    """
+
+    def test_overflow_sets_waiting_status(self):
+        coord = OmniSchedulingCoordinator(
+            scheduler_max_num_seqs=1,
+            stage_id=1,
+            async_chunk=True,
+        )
+
+        # r1 is currently RUNNING in the queue.
+        # r2, r3 were previously moved to _waiting_for_chunk_running.
+        r1 = _make_request("r1", status=RequestStatus.RUNNING)
+        r2 = _make_request("r2", status=RequestStatus.WAITING_FOR_CHUNK)
+        r3 = _make_request("r3", status=RequestStatus.WAITING_FOR_CHUNK)
+
+        running = [r1]
+        waiting = MockQueue([])
+        coord._waiting_for_chunk_running.extend([r2, r3])
+
+        # restore_queues puts r2, r3 back into running
+        coord.restore_queues(waiting, running)
+        self.assertEqual(len(running), 3)
+
+        # Now process_pending_chunks with r2, r3 chunks ready:
+        # _process_chunk_queue will:
+        #   r1 (RUNNING) → no chunk → move to _waiting_for_chunk_running
+        #   r2 (WAITING_FOR_CHUNK, chunk ready) → set RUNNING, stay in running
+        #   r3 (WAITING_FOR_CHUNK, chunk ready) → set RUNNING, stay in running
+        # running = [r2, r3], len=2 > max=1 → overflow
+        coord.process_pending_chunks(
+            waiting,
+            running,
+            chunk_ready_req_ids={"r2", "r3"},
+            chunk_finished_req_ids=set(),
+        )
+
+        self.assertEqual(len(running), 1)
+        self.assertEqual(len(waiting), 1)
+        overflow_req = list(waiting)[0]
+        self.assertEqual(
+            overflow_req.status,
+            RequestStatus.WAITING,
+            f"Overflowed request should have WAITING status, got {overflow_req.status}",
+        )
+
+    def test_overflow_does_not_strand_request(self):
+        """Without the fix, the overflowed request would keep its
+        RUNNING status in the waiting queue and never be re-scheduled."""
+        coord = OmniSchedulingCoordinator(
+            scheduler_max_num_seqs=1,
+            stage_id=1,
+            async_chunk=True,
+        )
+
+        r1 = _make_request("r1", status=RequestStatus.WAITING_FOR_CHUNK)
+        r2 = _make_request("r2", status=RequestStatus.WAITING_FOR_CHUNK)
+        coord._waiting_for_chunk_running.extend([r1, r2])
+
+        running: list = []
+        waiting = MockQueue([])
+
+        coord.restore_queues(waiting, running)
+        self.assertEqual(len(running), 2)
+
+        coord.process_pending_chunks(
+            waiting,
+            running,
+            chunk_ready_req_ids={"r1", "r2"},
+            chunk_finished_req_ids=set(),
+        )
+
+        self.assertEqual(len(running), 1)
+        self.assertEqual(len(waiting), 1)
+        for req in waiting:
+            self.assertNotEqual(req.status, RequestStatus.RUNNING, "Overflowed request must not keep RUNNING status")
+
+
 if __name__ == "__main__":
     unittest.main()

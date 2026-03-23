@@ -97,6 +97,10 @@ class OmniSchedulingCoordinator:
 
         while len(running_queue) > self._scheduler_max_num_seqs:
             request = running_queue.pop()
+            # Must reset status to WAITING so the scheduler treats it as
+            # schedulable work.  KV blocks are NOT freed here (unlike a
+            # real preemption), so PREEMPTED would be incorrect.
+            request.status = RequestStatus.WAITING
             waiting_queue.prepend_requests([request])
 
     def process_pending_full_payload_inputs(

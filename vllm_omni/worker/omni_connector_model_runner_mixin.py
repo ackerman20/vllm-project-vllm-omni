@@ -1228,6 +1228,8 @@ class OmniConnectorModelRunnerMixin:
                 self._work_available.wait(timeout=0.001)
                 self._work_available.clear()
 
+    _MAX_SEND_RETRIES = 3
+
     def _save_loop(self) -> None:
         """Background thread: send outgoing data via connector."""
         while not self._stop_event.is_set():
@@ -1243,18 +1245,46 @@ class OmniConnectorModelRunnerMixin:
                     del self._pending_save_reqs[req_id]
 
             if task is not None:
+                success = False
                 try:
-                    self._send_single_request(task)
+                    success = self._send_single_request(task)
                 except Exception:
                     logger.error(
                         "Error saving data for %s",
                         task.get("request_id"),
                         exc_info=True,
                     )
+                if not success:
+                    self._requeue_or_drop_failed_send(task)
                 continue
 
             self._work_available.wait(timeout=0.01)
             self._work_available.clear()
+
+    def _requeue_or_drop_failed_send(self, task: dict) -> None:
+        """Re-enqueue a failed send task or drop it after max retries."""
+        retry_count = task.get("_retry_count", 0) + 1
+        req_id = task.get("request_id")
+        if retry_count <= self._MAX_SEND_RETRIES:
+            task["_retry_count"] = retry_count
+            logger.warning(
+                "[Stage-%s] Re-enqueuing failed send for %s (retry %d/%d)",
+                getattr(self, "_stage_id", "?"),
+                req_id,
+                retry_count,
+                self._MAX_SEND_RETRIES,
+            )
+            with self._lock:
+                dq = self._pending_save_reqs.setdefault(req_id, deque())
+                dq.appendleft(task)
+        else:
+            logger.error(
+                "[Stage-%s] Giving up on send for %s after %d retries",
+                getattr(self, "_stage_id", "?"),
+                req_id,
+                self._MAX_SEND_RETRIES,
+            )
+            self._decrement_pending_save_count(req_id)
 
     # ------------------------------------------------------------------ #
     #  Chunk-level poll / send  (ported from OmniChunkTransferAdapter)
@@ -1438,11 +1468,16 @@ class OmniConnectorModelRunnerMixin:
             or "positional-only arguments passed as keyword arguments: 'is_finished'" in message
         )
 
-    def _send_single_request(self, task: dict) -> None:
-        """Send one queued task via connector.put()."""
+    def _send_single_request(self, task: dict) -> bool:
+        """Send one queued task via connector.put().
+
+        Returns True on success.  On failure (put() raises or returns
+        ``success=False``), returns False **without** decrementing
+        ``_pending_save_counts`` so the caller can retry or clean up.
+        """
         connector = self._omni_connector
         if connector is None:
-            return
+            return True
 
         request_id = task.get("request_id")
         payload_data = task.get("data")
@@ -1453,38 +1488,43 @@ class OmniConnectorModelRunnerMixin:
                 pooling_output=task.get("pooling_output"),
             )
         put_key = task.get("put_key")
-        success = False
-        _size = None
 
-        try:
-            success, _size, _metadata = connector.put(
-                from_stage=str(task["stage_id"]),
-                to_stage=str(task["next_stage_id"]),
-                put_key=put_key,
-                data=payload_data,
-            )
-            logger.info(
-                "[Stage-%s] _send_single_request: put_key=%s success=%s size=%s",
-                task["stage_id"],
-                put_key,
-                success,
-                _size,
-            )
-        finally:
-            cleanup_req_id = None
-            with self._lock:
-                remaining = self._pending_save_counts.get(request_id, 0)
-                if remaining > 1:
-                    self._pending_save_counts[request_id] = remaining - 1
-                elif remaining == 1:
-                    self._pending_save_counts.pop(request_id, None)
-                    if request_id in self._deferred_send_cleanup:
-                        self._deferred_send_cleanup.remove(request_id)
-                        cleanup_req_id = request_id
-                if cleanup_req_id is not None:
-                    self._put_req_chunk.pop(cleanup_req_id, None)
-                    self._send_side_request_payload.pop(cleanup_req_id, None)
-                    self._code_prompt_token_ids.pop(cleanup_req_id, None)
+        success, _size, _metadata = connector.put(
+            from_stage=str(task["stage_id"]),
+            to_stage=str(task["next_stage_id"]),
+            put_key=put_key,
+            data=payload_data,
+        )
+        logger.info(
+            "[Stage-%s] _send_single_request: put_key=%s success=%s size=%s",
+            task["stage_id"],
+            put_key,
+            success,
+            _size,
+        )
+
+        if not success:
+            return False
+
+        self._decrement_pending_save_count(request_id)
+        return True
+
+    def _decrement_pending_save_count(self, request_id: str) -> None:
+        """Decrement pending save count and run deferred cleanup if zero."""
+        cleanup_req_id = None
+        with self._lock:
+            remaining = self._pending_save_counts.get(request_id, 0)
+            if remaining > 1:
+                self._pending_save_counts[request_id] = remaining - 1
+            elif remaining == 1:
+                self._pending_save_counts.pop(request_id, None)
+                if request_id in self._deferred_send_cleanup:
+                    self._deferred_send_cleanup.remove(request_id)
+                    cleanup_req_id = request_id
+            if cleanup_req_id is not None:
+                self._put_req_chunk.pop(cleanup_req_id, None)
+                self._send_side_request_payload.pop(cleanup_req_id, None)
+                self._code_prompt_token_ids.pop(cleanup_req_id, None)
 
     # ------------------------------------------------------------------ #
     #  Payload accumulation  (ported from OmniChunkTransferAdapter)
