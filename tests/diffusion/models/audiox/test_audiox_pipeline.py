@@ -345,6 +345,7 @@ def test_audiox_pipeline_init_promotes_inner_model_to_float32(tmp_path, monkeypa
 
     cfg = OmniDiffusionConfig(model=str(tmp_path), model_class_name="AudioXPipeline")
     pipe = AudioXPipeline(od_config=cfg)
+    pipe.load_weights(iter(()))
 
     assert pipe._conditioning_dtype() == torch.float32
     assert all(p.dtype == torch.float32 for p in pipe._model.parameters())

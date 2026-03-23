@@ -146,7 +146,7 @@ def _mm_path_lookup(
 
 
 class AudioXPipeline(nn.Module, SupportAudioOutput):
-    """AudioX conditional diffusion.
+    """AudioX conditional diffusion (registry pipeline; weights applied in ``load_weights``).
 
     Tasks (``audiox_task`` on sampling params):
 
@@ -203,7 +203,6 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
         try:
             from vllm_omni.diffusion.models.audiox.inference.generation import generate_diffusion_cond
             from vllm_omni.diffusion.models.audiox.models.factory import create_model_from_config
-            from vllm_omni.diffusion.models.audiox.models.utils import copy_state_dict, load_ckpt_state_dict
         except ImportError as e:
             raise RuntimeError(
                 "Failed to import inlined AudioX modules under vllm_omni.diffusion.models.audiox "
@@ -212,26 +211,15 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
 
         patch_k_diffusion_sample_dpmpp_3m_sde()
         self._generate_diffusion_cond = generate_diffusion_cond
-        model = create_model_from_config(self._model_config)
-        copy_state_dict(model, load_ckpt_state_dict(ckpt_path))
-        if pretransform_path is not None and getattr(model, "pretransform", None) is not None:
-            model.pretransform.load_state_dict(load_ckpt_state_dict(pretransform_path), strict=False)
+        self._model = create_model_from_config(self._model_config)
+        self._main_ckpt_path = ckpt_path
+        self._pretransform_ckpt_path = pretransform_path
 
-        model.to(self.device).eval().requires_grad_(False)
-        # Diffusion init often uses bf16 (``od_config.dtype``). Upstream AudioX still forces fp32 in
-        # places (e.g. T5 ``proj_out(embeddings.float())``), so mixed dtypes reach MAF gating and fail.
-        # Stock AudioX inference is effectively float32; align the full module tree here.
-        model.to(torch.float32)
+        self.weights_sources: tuple = ()
         sample_rate = int(self._model_config.get("sample_rate", 48000))
         sample_size = int(self._model_config.get("sample_size", sample_rate * 10))
         ac_samples = _audio_conditioning_input_samples(self._model_config)
         audio_conditioning_samples = ac_samples if ac_samples is not None else sample_size
-        patch_audio_autoencoder_empty_features(
-            model,
-            audio_conditioning_samples=audio_conditioning_samples,
-            device=self.device,
-        )
-        self._model = model
         self._sample_rate = sample_rate
         self._sample_size = sample_size
         self._target_fps = int(self._model_config.get("video_fps", 5))
@@ -239,15 +227,36 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
         self._audio_conditioning_samples = audio_conditioning_samples
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        """Load AudioX checkpoint(s); called by ``DiffusersPipelineLoader`` after ``__init__``.
+
+        ``weights`` is usually empty (no ``weights_sources`` shards). Monolithic checkpoints use
+        ``torch.load`` / ``state_dict`` via ``load_ckpt_state_dict`` + ``copy_state_dict``.
+        """
         del weights
-        # Weights are loaded in __init__ via AudioX ``copy_state_dict``; the diffusers loader
-        # still calls this hook and would treat an empty set as "nothing loaded".
+        from vllm_omni.diffusion.models.audiox.models.utils import copy_state_dict, load_ckpt_state_dict
+
+        copy_state_dict(self._model, load_ckpt_state_dict(self._main_ckpt_path))
+        if self._pretransform_ckpt_path is not None and getattr(self._model, "pretransform", None) is not None:
+            self._model.pretransform.load_state_dict(
+                load_ckpt_state_dict(self._pretransform_ckpt_path), strict=False
+            )
+
+        # Upstream AudioX inference is effectively float32 (e.g. T5 ``proj_out(embeddings.float())``).
+        self._model.to(torch.float32)
+        patch_device = next(self._model.parameters()).device
+        patch_audio_autoencoder_empty_features(
+            self._model,
+            audio_conditioning_samples=self._audio_conditioning_samples,
+            device=patch_device,
+        )
+        self._model.eval().requires_grad_(False)
+
         names = {n for n, _ in self.named_parameters()}
         names.update(n for n, _ in self.named_buffers())
         return names
 
     def _conditioning_dtype(self) -> torch.dtype:
-        """Dtype of loaded AudioX weights (e.g. bf16 when ``od_config.dtype`` is used in the loader)."""
+        """Dtype of the inner model's floating-point parameters (forced to float32 after ``load_weights``)."""
         model = getattr(self, "_model", None)
         if model is None:
             return torch.float32

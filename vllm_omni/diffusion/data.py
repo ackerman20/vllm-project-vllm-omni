@@ -617,9 +617,8 @@ class OmniDiffusionConfig:
             kwargs.pop("static_lora_scale", None)
 
         # Check environment variable as fallback for cache_backend
-        # Support both old DIFFUSION_CACHE_ADAPTER and new DIFFUSION_CACHE_BACKEND for backwards compatibility
         if "cache_backend" not in kwargs:
-            cache_backend = os.environ.get("DIFFUSION_CACHE_BACKEND") or os.environ.get("DIFFUSION_CACHE_ADAPTER")
+            cache_backend = os.environ.get("DIFFUSION_CACHE_BACKEND")
             kwargs["cache_backend"] = cache_backend.lower() if cache_backend else "none"
 
         # Filter kwargs to only include valid fields

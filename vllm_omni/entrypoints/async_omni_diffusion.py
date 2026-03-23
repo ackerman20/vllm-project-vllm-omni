@@ -105,8 +105,6 @@ class AsyncOmniDiffusion:
                 od_config.update_multimodal_support()
 
                 tf_config_dict = get_hf_file_to_dict("transformer/config.json", od_config.model)
-                # Some custom bundles (e.g. AudioX) ship `model_index.json` but no diffusers
-                # transformer config; treat a missing file like an empty dict.
                 if not isinstance(tf_config_dict, dict):
                     tf_config_dict = {}
                 od_config.tf_model_config = TransformerConfig.from_dict(tf_config_dict)
