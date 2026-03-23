@@ -8,8 +8,20 @@ def load_ckpt_state_dict(ckpt_path):
         state_dict = load_file(ckpt_path)
     else:
         state_dict = torch.load(ckpt_path, map_location="cpu")["state_dict"]
-    
+
     return state_dict
+
+
+def copy_state_dict(model, state_dict):
+    """Load ``state_dict`` into ``model`` for keys that exist with matching shapes (non-strict)."""
+    model_state_dict = model.state_dict()
+    for key in state_dict:
+        if key in model_state_dict and state_dict[key].shape == model_state_dict[key].shape:
+            if isinstance(state_dict[key], torch.nn.Parameter):
+                state_dict[key] = state_dict[key].data
+            model_state_dict[key] = state_dict[key]
+
+    model.load_state_dict(model_state_dict, strict=False)
 
 def remove_weight_norm_from_model(model):
     for module in model.modules():

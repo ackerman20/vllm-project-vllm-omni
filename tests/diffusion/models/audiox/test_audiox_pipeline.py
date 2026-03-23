@@ -324,7 +324,6 @@ def test_audiox_pipeline_init_promotes_inner_model_to_float32(tmp_path, monkeypa
     """Regression: full ``model.to(torch.float32)`` so MAF / T5 paths do not mix bf16 vs fp32."""
     import vllm_omni.diffusion.models.audiox.models.factory as audiox_factory
     import vllm_omni.diffusion.models.audiox.models.utils as audiox_model_utils
-    import vllm_omni.diffusion.models.audiox.training.utils as audiox_training_utils
 
     monkeypatch.setattr(
         audiox_factory,
@@ -333,7 +332,7 @@ def test_audiox_pipeline_init_promotes_inner_model_to_float32(tmp_path, monkeypa
     )
     monkeypatch.setattr(audiox_model_utils, "load_ckpt_state_dict", lambda _path: {})
     monkeypatch.setattr(
-        audiox_training_utils,
+        audiox_model_utils,
         "copy_state_dict",
         lambda _model, _state_dict: None,
     )

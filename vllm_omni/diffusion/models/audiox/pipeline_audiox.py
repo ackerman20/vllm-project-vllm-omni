@@ -161,7 +161,7 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
 
     Requires ``od_config.model`` (``config.json`` + ``model.ckpt`` or ``model_index.json``) and
     third-party Python deps used by the inlined AudioX modules under this package
-    (``inference/``, ``models/``, ``training/``, ``data/``).
+    (``inference/``, ``models/``, ``data/``).
     """
 
     support_audio_output: ClassVar[bool] = True
@@ -203,8 +203,7 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
         try:
             from vllm_omni.diffusion.models.audiox.inference.generation import generate_diffusion_cond
             from vllm_omni.diffusion.models.audiox.models.factory import create_model_from_config
-            from vllm_omni.diffusion.models.audiox.models.utils import load_ckpt_state_dict
-            from vllm_omni.diffusion.models.audiox.training.utils import copy_state_dict
+            from vllm_omni.diffusion.models.audiox.models.utils import copy_state_dict, load_ckpt_state_dict
         except ImportError as e:
             raise RuntimeError(
                 "Failed to import inlined AudioX modules under vllm_omni.diffusion.models.audiox "
