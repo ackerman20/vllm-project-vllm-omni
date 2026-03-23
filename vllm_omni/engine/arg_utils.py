@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import vllm.envs as envs
-from vllm.engine.arg_utils import EngineArgs
+from vllm.engine.arg_utils import AsyncEngineArgs, EngineArgs
 from vllm.logger import init_logger
 from vllm.transformers_utils.gguf_utils import is_gguf
 
@@ -92,6 +92,21 @@ class OmniEngineArgs(EngineArgs):
     task_type: str | None = None
     worker_cls: str = None
     enable_sleep_mode: bool = False
+    omni: bool = False
+
+    @classmethod
+    def _add_omni_specific_args(cls, parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+        try:
+            parser.add_argument("--omni", action="store_true", default=False, help="Enable Omni engine features.")
+        except argparse.ArgumentError:
+            pass
+        try:
+            parser.add_argument(
+                "--enable-sleep-mode", action="store_true", default=False, help="Enable GPU memory pool for sleep mode."
+            )
+        except argparse.ArgumentError:
+            pass
+        return parser
 
     def __post_init__(self) -> None:
         if self.worker_cls is None or self.worker_cls == "vllm.v1.worker.gpu_worker.Worker":
@@ -231,3 +246,12 @@ class OmniEngineArgs(EngineArgs):
         omni_config.hf_config.architectures = omni_config.architectures
 
         return omni_config
+
+
+@dataclass
+class OmniAsyncEngineArgs(AsyncEngineArgs, OmniEngineArgs):
+    @classmethod
+    def add_cli_args(cls, parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+        parser = AsyncEngineArgs.add_cli_args(parser)
+        parser = OmniEngineArgs._add_omni_specific_args(parser)
+        return parser
