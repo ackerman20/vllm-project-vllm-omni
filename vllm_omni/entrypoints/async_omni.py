@@ -242,7 +242,17 @@ class AsyncOmni(EngineClient, OmniBase):
             logger.info(f"[AsyncOmni] Request {request_id} aborted.")
             raise
         except Exception:
-            self.request_states.pop(request_id, None)
+            if req_state is not None:
+                try:
+                    await self.abort(request_id)
+                except Exception:
+                    logger.exception(
+                        "[AsyncOmni] Failed to abort request %s after unexpected error.",
+                        request_id,
+                    )
+                    self.request_states.pop(request_id, None)
+            else:
+                self.request_states.pop(request_id, None)
             raise
 
     async def encode(
