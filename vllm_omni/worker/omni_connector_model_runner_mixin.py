@@ -275,16 +275,26 @@ class OmniConnectorModelRunnerMixin:
 
         active_req_ids = set(active_req_ids)
         pending_req_ids = set(getattr(self, "_pending_load_reqs", {}).keys())
-        # A pending connector recv remains live even after the first chunk lands.
-        # The scheduler still needs the ready signal from get_omni_connector_output()
-        # before the request can transition out of WAITING_FOR_CHUNK.
+        # Pending recv requests may not yet be in the caller's active set
+        # (e.g. WAITING_FOR_CHUNK requests live in the coordinator's internal
+        # queues, not in model runner self.requests). Protect them so that
+        # legitimate waiting requests are not pruned.
         active_req_ids.update(pending_req_ids)
         stale_req_ids: set[str] = set()
 
+        # NOTE: _pending_load_reqs is excluded from the scan list because
+        # all its entries are unconditionally protected above.  The mixin
+        # cannot distinguish a legitimately-waiting pending recv from an
+        # orphaned one (only the coordinator/scheduler knows).
+        #
+        # Orphaned pending recv entries (e.g. from upstream stage crash)
+        # are handled by OmniSchedulingCoordinator.collect_timed_out_request_ids()
+        # which detects wait-time violations.  The scheduler then removes the
+        # request from its queues, sets FINISHED_ERROR, and calls _free_request()
+        # which ultimately triggers cleanup_finished_request() here.
         for attr_name in (
             "_request_ids_mapping",
             "_get_req_chunk",
-            "_pending_load_reqs",
             "_finished_load_reqs",
             "_chunk_ready_req_ids",
             "_chunk_finished_req_ids",
@@ -644,14 +654,26 @@ class OmniConnectorModelRunnerMixin:
         it -- ``get_omni_connector_output()`` is the sole consumer that
         drains and resets ``_finished_load_reqs`` at the end of each
         ``execute_model`` cycle.
+
+        Returns **shallow copies** of the cached payloads so that the
+        caller can read them without racing against the background recv
+        thread, which may concurrently mutate the live cache entries via
+        ``dict.update()``.
         """
         with self._lock:
             finished = set(self._finished_load_reqs)
-        if not finished:
-            return {}
+            if not finished:
+                return {}
+            # Snapshot the payloads under the lock to avoid racing with
+            # _poll_single_request which does existing.update(payload_data)
+            # on the same dict objects.
+            result = {}
+            for rid in finished:
+                payload = self._local_stage_payload_cache.get(rid)
+                result[rid] = dict(payload) if isinstance(payload, dict) else payload
 
         self._chunk_ready_req_ids.update(finished)
-        return {rid: self._local_stage_payload_cache.get(rid) for rid in finished}
+        return result
 
     def send_chunk(
         self,
@@ -1206,6 +1228,8 @@ class OmniConnectorModelRunnerMixin:
                 self._work_available.wait(timeout=0.001)
                 self._work_available.clear()
 
+    _MAX_SEND_RETRIES = 3
+
     def _save_loop(self) -> None:
         """Background thread: send outgoing data via connector."""
         while not self._stop_event.is_set():
@@ -1221,18 +1245,46 @@ class OmniConnectorModelRunnerMixin:
                     del self._pending_save_reqs[req_id]
 
             if task is not None:
+                success = False
                 try:
-                    self._send_single_request(task)
+                    success = self._send_single_request(task)
                 except Exception:
                     logger.error(
                         "Error saving data for %s",
                         task.get("request_id"),
                         exc_info=True,
                     )
+                if not success:
+                    self._requeue_or_drop_failed_send(task)
                 continue
 
             self._work_available.wait(timeout=0.01)
             self._work_available.clear()
+
+    def _requeue_or_drop_failed_send(self, task: dict) -> None:
+        """Re-enqueue a failed send task or drop it after max retries."""
+        retry_count = task.get("_retry_count", 0) + 1
+        req_id = task.get("request_id")
+        if retry_count <= self._MAX_SEND_RETRIES:
+            task["_retry_count"] = retry_count
+            logger.warning(
+                "[Stage-%s] Re-enqueuing failed send for %s (retry %d/%d)",
+                getattr(self, "_stage_id", "?"),
+                req_id,
+                retry_count,
+                self._MAX_SEND_RETRIES,
+            )
+            with self._lock:
+                dq = self._pending_save_reqs.setdefault(req_id, deque())
+                dq.appendleft(task)
+        else:
+            logger.error(
+                "[Stage-%s] Giving up on send for %s after %d retries",
+                getattr(self, "_stage_id", "?"),
+                req_id,
+                self._MAX_SEND_RETRIES,
+            )
+            self._decrement_pending_save_count(req_id)
 
     # ------------------------------------------------------------------ #
     #  Chunk-level poll / send  (ported from OmniChunkTransferAdapter)
@@ -1416,11 +1468,16 @@ class OmniConnectorModelRunnerMixin:
             or "positional-only arguments passed as keyword arguments: 'is_finished'" in message
         )
 
-    def _send_single_request(self, task: dict) -> None:
-        """Send one queued task via connector.put()."""
+    def _send_single_request(self, task: dict) -> bool:
+        """Send one queued task via connector.put().
+
+        Returns True on success.  On failure (put() raises or returns
+        ``success=False``), returns False **without** decrementing
+        ``_pending_save_counts`` so the caller can retry or clean up.
+        """
         connector = self._omni_connector
         if connector is None:
-            return
+            return True
 
         request_id = task.get("request_id")
         payload_data = task.get("data")
@@ -1431,48 +1488,59 @@ class OmniConnectorModelRunnerMixin:
                 pooling_output=task.get("pooling_output"),
             )
         put_key = task.get("put_key")
-        success = False
-        _size = None
 
-        try:
-            success, _size, _metadata = connector.put(
-                from_stage=str(task["stage_id"]),
-                to_stage=str(task["next_stage_id"]),
-                put_key=put_key,
-                data=payload_data,
-            )
-            logger.info(
-                "[Stage-%s] _send_single_request: put_key=%s success=%s size=%s",
-                task["stage_id"],
-                put_key,
-                success,
-                _size,
-            )
-        finally:
-            cleanup_req_id = None
-            with self._lock:
-                remaining = self._pending_save_counts.get(request_id, 0)
-                if remaining > 1:
-                    self._pending_save_counts[request_id] = remaining - 1
-                elif remaining == 1:
-                    self._pending_save_counts.pop(request_id, None)
-                    if request_id in self._deferred_send_cleanup:
-                        self._deferred_send_cleanup.remove(request_id)
-                        cleanup_req_id = request_id
-                if cleanup_req_id is not None:
-                    self._put_req_chunk.pop(cleanup_req_id, None)
-                    self._send_side_request_payload.pop(cleanup_req_id, None)
-                    self._code_prompt_token_ids.pop(cleanup_req_id, None)
+        success, _size, _metadata = connector.put(
+            from_stage=str(task["stage_id"]),
+            to_stage=str(task["next_stage_id"]),
+            put_key=put_key,
+            data=payload_data,
+        )
+        logger.info(
+            "[Stage-%s] _send_single_request: put_key=%s success=%s size=%s",
+            task["stage_id"],
+            put_key,
+            success,
+            _size,
+        )
+
+        if not success:
+            return False
+
+        self._decrement_pending_save_count(request_id)
+        return True
+
+    def _decrement_pending_save_count(self, request_id: str) -> None:
+        """Decrement pending save count and run deferred cleanup if zero."""
+        cleanup_req_id = None
+        with self._lock:
+            remaining = self._pending_save_counts.get(request_id, 0)
+            if remaining > 1:
+                self._pending_save_counts[request_id] = remaining - 1
+            elif remaining == 1:
+                self._pending_save_counts.pop(request_id, None)
+                if request_id in self._deferred_send_cleanup:
+                    self._deferred_send_cleanup.remove(request_id)
+                    cleanup_req_id = request_id
+            if cleanup_req_id is not None:
+                self._put_req_chunk.pop(cleanup_req_id, None)
+                self._send_side_request_payload.pop(cleanup_req_id, None)
+                self._code_prompt_token_ids.pop(cleanup_req_id, None)
 
     # ------------------------------------------------------------------ #
     #  Payload accumulation  (ported from OmniChunkTransferAdapter)
     # ------------------------------------------------------------------ #
 
     def _accumulate_payload(self, req_id: str, payload_data: dict[str, Any]) -> dict[str, Any]:
-        """Accumulate chunk payloads (concat tensors, extend lists)."""
+        """Accumulate chunk payloads (concat tensors, extend lists).
+
+        Returns a **shallow copy** of the accumulated state so callers
+        (e.g. ``_poll_single_request``) can store it in
+        ``_local_stage_payload_cache`` without aliasing the authoritative
+        ``_send_side_request_payload`` dict.
+        """
         if req_id not in self._send_side_request_payload:
             self._send_side_request_payload[req_id] = dict(payload_data)
-            return self._send_side_request_payload[req_id]
+            return dict(self._send_side_request_payload[req_id])
 
         origin = self._send_side_request_payload[req_id]
         merged = dict(origin)
@@ -1542,7 +1610,7 @@ class OmniConnectorModelRunnerMixin:
             merged.pop(THINKER_DECODE_TOKEN_START_KEY, None)
             merged.pop(THINKER_DECODE_TOKEN_END_KEY, None)
         self._send_side_request_payload[req_id] = merged
-        return merged
+        return dict(merged)
 
     def drop_inactive_request_runtime_state(self, req_id: str) -> None:
         """Clear inactive request state used by both the runner and mixin.

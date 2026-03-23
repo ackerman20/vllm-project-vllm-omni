@@ -561,6 +561,33 @@ class OmniGenerationScheduler(VLLMScheduler):
                         request.request_id,
                     )
 
+        # [Omni] Abort requests that have been waiting for chunk/input
+        # longer than the configured timeout.  See comment in
+        # OmniARScheduler.update_from_output for why finish_requests()
+        # cannot be used here.
+        if self.chunk_coordinator is not None:
+            _timeout = getattr(self, "_omni_chunk_timeout_s", 300.0)
+            timed_out_ids = self.chunk_coordinator.collect_timed_out_request_ids(_timeout)
+            if timed_out_ids:
+                timed_out_reqs = [self.requests[rid] for rid in timed_out_ids if rid in self.requests]
+                timed_out_set = set(timed_out_reqs)
+                self.running = remove_all(self.running, timed_out_set)
+                self.waiting.remove_requests(timed_out_reqs)
+                self.skipped_waiting.remove_requests(timed_out_reqs)
+                for request in timed_out_reqs:
+                    request.status = RequestStatus.FINISHED_ERROR
+                    self._free_request(request)
+                    outputs[request.client_index].append(
+                        EngineCoreOutput(
+                            request_id=request.request_id,
+                            new_token_ids=[],
+                            finish_reason=request.get_finished_reason(),
+                            events=request.take_events(),
+                            trace_headers=request.trace_headers,
+                            num_cached_tokens=max(getattr(request, "num_cached_tokens", 0), 0),
+                        )
+                    )
+
         # KV Connector: update state for finished KV Transfers.
         if kv_connector_output:
             self._update_from_kv_xfer_finished(kv_connector_output)
