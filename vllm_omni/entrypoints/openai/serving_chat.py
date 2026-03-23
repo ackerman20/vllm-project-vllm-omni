@@ -325,7 +325,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     try:
                         img_bytes = base64.b64decode(reference_images[0])
                         img = Image.open(BytesIO(img_bytes))
-                        engine_prompt_image = {"img2img": img}
+                        engine_prompt_image = {"image": img, "img2img": img}
                         is_img2img = True
                     except Exception:
                         engine_prompt_image = None
@@ -333,7 +333,9 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 # Override the prompts produced by chat-template preprocessing.
                 tprompt: OmniTextPrompt = {"prompt": extracted_prompt}
                 if is_img2img:
-                    tprompt["modalities"] = ["img2img"]
+                    if tprompt["prompt"] and "<|image_pad|>" not in tprompt["prompt"]:
+                        tprompt["prompt"] = f"<|image_pad|>{tprompt['prompt']}"
+                    tprompt["modalities"] = ["image", "img2img"]
                 else:
                     tprompt["modalities"] = ["image"]
                 if negative_prompt is not None:

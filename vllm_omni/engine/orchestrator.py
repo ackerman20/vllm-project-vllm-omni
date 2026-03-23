@@ -268,6 +268,9 @@ class Orchestrator:
                     continue
                 idle = False
 
+                # Handle prefill-finished KV-ready signals before finished outputs.
+                await self._handle_kv_ready_raw_outputs(stage_id, raw_outputs)
+
                 # 2) Process raw outputs through the output processor
                 request_outputs = await self._process_stage_outputs(stage_id, raw_outputs)
 
@@ -313,25 +316,7 @@ class Orchestrator:
         # CFG companion handling: companions don't produce user-visible output
         # and don't forward to the next stage directly.
         if finished and req_id in self._companion_ids:
-            parent_id = self._companion_to_parent.get(req_id)
-            if parent_id is not None:
-                self._companion_done.setdefault(parent_id, set()).add(req_id)
-                logger.debug(
-                    "[Orchestrator] CFG companion %s done (parent=%s)",
-                    req_id,
-                    parent_id,
-                )
-                # Check if parent is waiting and all companions are done
-                if parent_id in self._deferred_parents and self._all_companions_done(parent_id):
-                    deferred = self._deferred_parents.pop(parent_id)
-                    parent_state = self.request_states.get(parent_id)
-                    if parent_state is not None:
-                        await self._forward_to_next_stage(
-                            parent_id,
-                            deferred["stage_id"],
-                            deferred["output"],
-                            parent_state,
-                        )
+            await self._handle_cfg_companion_ready(req_id)
             self.request_states.pop(req_id, None)
             return
 
@@ -358,8 +343,13 @@ class Orchestrator:
                 }
             )
 
-        if finished and stage_id < req_state.final_stage_id and not self.async_chunk:
-            # If this parent has CFG companions, defer forwarding until all done
+        if (
+            finished
+            and stage_id < req_state.final_stage_id
+            and not self.async_chunk
+            and not self._next_stage_already_submitted(stage_id, req_state)
+        ):
+            # If this parent has CFG companions, defer forwarding until all done.
             if req_id in self._companion_map and not self._all_companions_done(req_id):
                 self._deferred_parents[req_id] = {
                     "stage_id": stage_id,
@@ -392,6 +382,70 @@ class Orchestrator:
             return True
         done_set = self._companion_done.get(parent_id, set())
         return all(cid in done_set for cid in role_map.values())
+
+    def _next_stage_already_submitted(self, stage_id: int, req_state: OrchestratorRequestState) -> bool:
+        next_stage_id = stage_id + 1
+        return next_stage_id in req_state.stage_submit_ts
+
+    async def _handle_cfg_companion_ready(self, req_id: str) -> None:
+        parent_id = self._companion_to_parent.get(req_id)
+        if parent_id is None:
+            return
+        done_set = self._companion_done.setdefault(parent_id, set())
+        if req_id in done_set:
+            return
+        done_set.add(req_id)
+        logger.info(
+            "[Orchestrator] CFG companion ready for forward: %s (parent=%s)",
+            req_id,
+            parent_id,
+        )
+        if parent_id in self._deferred_parents and self._all_companions_done(parent_id):
+            deferred = self._deferred_parents.pop(parent_id)
+            parent_state = self.request_states.get(parent_id)
+            if parent_state is not None and not self._next_stage_already_submitted(deferred["stage_id"], parent_state):
+                await self._forward_to_next_stage(
+                    parent_id,
+                    deferred["stage_id"],
+                    deferred["output"],
+                    parent_state,
+                )
+
+    async def _handle_kv_ready_raw_outputs(self, stage_id: int, raw_outputs: EngineCoreOutputs) -> None:
+        """Forward split requests once stage-0 KV is ready, not only when decode fully finishes."""
+        if self.async_chunk:
+            return
+        for raw_output in raw_outputs.outputs:
+            kv_ready = getattr(raw_output, "kv_transfer_params", None) is not None
+            if not kv_ready:
+                continue
+            req_id = raw_output.request_id
+            req_state = self.request_states.get(req_id)
+            if req_state is None:
+                continue
+            if req_id in self._companion_ids:
+                await self._handle_cfg_companion_ready(req_id)
+                continue
+            if stage_id >= req_state.final_stage_id:
+                continue
+            if self._next_stage_already_submitted(stage_id, req_state):
+                continue
+            if req_id in self._companion_map and not self._all_companions_done(req_id):
+                self._deferred_parents[req_id] = {
+                    "stage_id": stage_id,
+                    "output": raw_output,
+                }
+                logger.info(
+                    "[Orchestrator] Parent %s KV ready; deferred until CFG companions are ready",
+                    req_id,
+                )
+            else:
+                logger.info(
+                    "[Orchestrator] Parent %s KV ready; forwarding to stage-%s before decode completion",
+                    req_id,
+                    stage_id + 1,
+                )
+                await self._forward_to_next_stage(req_id, stage_id, raw_output, req_state)
 
     def _build_stage_metrics(
         self,
@@ -440,6 +494,26 @@ class Orchestrator:
             ),
         )
 
+    def _build_kv_sender_info(self, sender_stage_id: int) -> dict[int, dict[str, Any]] | None:
+        """Build per-request sender info for diffusion KV-transfer receivers."""
+        if sender_stage_id < 0 or sender_stage_id >= self.num_stages:
+            return None
+
+        sender_stage = self.stage_clients[sender_stage_id]
+        get_sender_info = getattr(sender_stage, "get_kv_sender_info", None)
+        if not callable(get_sender_info):
+            return None
+
+        sender_info = get_sender_info()
+        if not sender_info:
+            logger.warning(
+                "[Orchestrator] Stage-%s has no KV sender info available",
+                sender_stage_id,
+            )
+            return None
+
+        return {sender_stage_id: sender_info}
+
     async def _forward_to_next_stage(
         self,
         req_id: str,
@@ -485,7 +559,13 @@ class Orchestrator:
                         req_id,
                     )
 
-            await next_client.add_request_async(req_id, diffusion_prompt, params)
+            kv_sender_info = self._build_kv_sender_info(sender_stage_id=stage_id)
+            await next_client.add_request_async(
+                req_id,
+                diffusion_prompt,
+                params,
+                kv_sender_info=kv_sender_info,
+            )
             req_state.stage_submit_ts[next_stage_id] = _time.time()
             return
 
@@ -652,7 +732,16 @@ class Orchestrator:
             params = req_state.sampling_params_list[next_stage_id]
 
             if next_client.stage_type == "diffusion":
-                await next_client.add_request_async(request_id, req_state.prompt, params)
+                source_stage_id = next_stage_id - 1
+                if getattr(next_client, "engine_input_source", None):
+                    source_stage_id = next_client.engine_input_source[0]
+                kv_sender_info = self._build_kv_sender_info(sender_stage_id=source_stage_id)
+                await next_client.add_request_async(
+                    request_id,
+                    req_state.prompt,
+                    params,
+                    kv_sender_info=kv_sender_info,
+                )
                 req_state.stage_submit_ts[next_stage_id] = _time.time()
                 continue
 
