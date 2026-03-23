@@ -244,14 +244,17 @@ def _audiox_pipeline_stub_for_forward():
     return p
 
 
-@pytest.mark.parametrize("task,expected_text", [
-    ("t2a", "city ambience"),
-    ("t2m", "waltz"),
-    ("v2a", ""),
-    ("v2m", ""),
-    ("tv2a", "wind in trees"),
-    ("tv2m", "symphony"),
-])
+@pytest.mark.parametrize(
+    "task,expected_text",
+    [
+        ("t2a", "city ambience"),
+        ("t2m", "waltz"),
+        ("v2a", ""),
+        ("v2m", ""),
+        ("tv2a", "wind in trees"),
+        ("tv2m", "symphony"),
+    ],
+)
 def test_audiox_forward_all_six_tasks_conditioning_text(task: str, expected_text: str):
     from vllm_omni.diffusion.models.audiox.pipeline_audiox import AudioXPipeline
     from vllm_omni.diffusion.request import OmniDiffusionRequest

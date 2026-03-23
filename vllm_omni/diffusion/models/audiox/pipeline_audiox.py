@@ -332,9 +332,7 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
 
         tensors: list[torch.Tensor] = []
         for i, _raw in enumerate(raw_prompts):
-            src = _mm_path_lookup(
-                _raw, extra, i, mm_key="video", paths_key="video_paths", single_key="video_path"
-            )
+            src = _mm_path_lookup(_raw, extra, i, mm_key="video", paths_key="video_paths", single_key="video_path")
             if src is None:
                 raise ValueError(
                     f"audiox_task={task_norm!r} requires video input: set extra_args['video_path'], "

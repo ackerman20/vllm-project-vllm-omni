@@ -93,9 +93,7 @@ class HyperConnections(Module):
         return x, apply_residual
 
     @staticmethod
-    def get_expand_reduce_stream_functions(
-        num_streams: int, disable: bool = False
-    ) -> tuple[Callable, Callable]:
+    def get_expand_reduce_stream_functions(num_streams: int, disable: bool = False) -> tuple[Callable, Callable]:
         if disable or num_streams <= 1:
             return nn.Identity(), nn.Identity()
 
@@ -190,9 +188,7 @@ class JointAttention(Module):
         all_qkvs = []
         all_masks = []
 
-        for x, mask, to_qkv, q_rmsnorm, k_rmsnorm in zip(
-            inputs, masks, self.to_qkv, self.q_rmsnorms, self.k_rmsnorms
-        ):
+        for x, mask, to_qkv, q_rmsnorm, k_rmsnorm in zip(inputs, masks, self.to_qkv, self.q_rmsnorms, self.k_rmsnorms):
             qkv = to_qkv(x)
             qkv = self.split_heads(qkv)
 
@@ -300,8 +296,7 @@ class MMDiTBlock(Module):
         skip_feedforward_text_tokens: bool = True,
     ):
         assert not (exists(time_cond) ^ self.has_cond), (
-            "time condition must be passed in if dim_cond is set at init. "
-            "it should not be passed in if not set"
+            "time condition must be passed in if dim_cond is set at init. it should not be passed in if not set"
         )
 
         if self.has_cond:

@@ -69,12 +69,16 @@ def parse_args() -> argparse.Namespace:
         help="Optional reference / control audio (WAV or other formats supported by AudioX loaders).",
     )
     p.add_argument("--output", type=str, default="audiox_out.wav", help="Output WAV path.")
-    p.add_argument("--sample-rate", type=int, default=48000, help="Sample rate for saving WAV (model default is often 48 kHz).")
+    p.add_argument(
+        "--sample-rate", type=int, default=48000, help="Sample rate for saving WAV (model default is often 48 kHz)."
+    )
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--num-inference-steps", type=int, default=100)
     p.add_argument("--guidance-scale", type=float, default=6.0)
     p.add_argument("--seconds-start", type=float, default=0.0)
-    p.add_argument("--seconds-total", type=float, default=None, help="Audio length in seconds (default: from model config).")
+    p.add_argument(
+        "--seconds-total", type=float, default=None, help="Audio length in seconds (default: from model config)."
+    )
     p.add_argument(
         "--enable-diffusion-pipeline-profiler",
         action="store_true",

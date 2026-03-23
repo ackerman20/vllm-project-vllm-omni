@@ -58,9 +58,9 @@ def read_audiox_video_from_path(path: str, *, seek_time: float, duration: float,
     ``repeat_times`` can be ``1.0`` and ``tensor.repeat(1.0, 1, 1, 1)`` raises a PyTorch
     ``TypeError``. We sample with decord and run local :func:`adjust_video_duration` instead.
     """
+    import torchvision.transforms as transforms
     from decord import VideoReader, cpu
     from PIL import Image
-    import torchvision.transforms as transforms
 
     ext = os.path.splitext(path)[1].lower()
     if ext in (".jpg", ".jpeg", ".png"):

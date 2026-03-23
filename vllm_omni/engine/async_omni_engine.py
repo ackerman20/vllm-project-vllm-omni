@@ -846,11 +846,7 @@ class AsyncOmniEngine:
                     "num_weight_load_threads": kwargs.get("num_weight_load_threads", 4),
                     "quantization": kwargs.get("quantization", None),
                     "enable_diffusion_pipeline_profiler": kwargs.get("enable_diffusion_pipeline_profiler", False),
-                    **(
-                        {"audiox_reference_audio_path": p}
-                        if (p := kwargs.get("audiox_reference_audio_path"))
-                        else {}
-                    ),
+                    **({"audiox_reference_audio_path": p} if (p := kwargs.get("audiox_reference_audio_path")) else {}),
                     "model_stage": "diffusion",
                 },
                 "final_output": True,
