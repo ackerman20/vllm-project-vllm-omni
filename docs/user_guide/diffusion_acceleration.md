@@ -88,9 +88,6 @@ The following table shows which models are currently supported by each accelerat
 |-------|------------------|:--------:|:---------:|:----------:|:--------------:|:------------:|:----:|:------------------:|
 | **AudioX** | `HKUSTAudio/AudioX`, `HKUSTAudio/AudioX-MAF`, `HKUSTAudio/AudioX-MAF-MMDiT` | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 
-!!! note "AudioX acceleration"
-    **Not supported yet** for `AudioXPipeline` (all three variants): cache backends, sequence/CFG/tensor/VAE parallelism, and HSDP are not validated or wired. The table uses ❌ until a path is implemented and tested; ✅ will appear only when a feature is explicitly supported.
-
 ### Quantization
 
 | Model | Model Identifier | FP8 | Int8 |
