@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 import torch
 
-from vllm_omni.diffusion.models.audiox.video_io import (
+from vllm_omni.diffusion.models.audiox.utils.video_io import (
     adjust_video_duration,
     coerce_video_source,
     read_audiox_video_from_path,
@@ -111,7 +111,7 @@ def test_coerce_video_source_str_delegates_to_read(tmp_path: Path, monkeypatch: 
         return torch.ones(2, 3, 224, 224)
 
     monkeypatch.setattr(
-        "vllm_omni.diffusion.models.audiox.video_io.read_audiox_video_from_path",
+        "vllm_omni.diffusion.models.audiox.utils.video_io.read_audiox_video_from_path",
         fake_read,
     )
     out = coerce_video_source(str(png), seek_time=1.0, duration=2.0, target_fps=8)

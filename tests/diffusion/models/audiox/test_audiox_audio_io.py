@@ -3,7 +3,7 @@
 
 import torch
 
-from vllm_omni.diffusion.models.audiox.audio_io import tensor_to_reference_audio
+from vllm_omni.diffusion.models.audiox.utils.audio_io import tensor_to_reference_audio
 
 
 def test_tensor_to_reference_audio_stereo_pad_trim():
