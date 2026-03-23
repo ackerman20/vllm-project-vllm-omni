@@ -60,10 +60,9 @@ class OmniGPUWorkerBase(GPUWorker):
             If NVML is unavailable, falls back to profiling data:
             available = requested - (weights + activations + non_torch)
         """
-        is_amd = hasattr(torch.version, "hip") and torch.version.hip is not None
         if kv_cache_memory_bytes := self.cache_config.kv_cache_memory_bytes:
             self.model_runner.profile_run()
-            if is_amd:
+            if current_omni_platform.is_rocm():
                 torch.cuda.synchronize()
             return kv_cache_memory_bytes
 
