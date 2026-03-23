@@ -348,15 +348,17 @@ class AsyncOmniEngine:
                         coordinator=coordinator,
                         addresses=addresses,
                     )
+                    logger.info("[AsyncOmniEngine] Stage %s engine launch started", metadata.stage_id)
+                    # Keep the stage-specific device visibility until vLLM
+                    # finishes starting all child processes.
+                    launch_cm.__exit__(None, None, None)
+                    logger.info("[AsyncOmniEngine] Stage %s engine startup completed", metadata.stage_id)
                 finally:
                     if previous_visible_devices is None:
                         current_omni_platform.unset_device_control_env_var()
                     else:
                         current_omni_platform.set_device_control_env_var(previous_visible_devices)
 
-            logger.info("[AsyncOmniEngine] Stage %s engine launch started", metadata.stage_id)
-            launch_cm.__exit__(None, None, None)
-            logger.info("[AsyncOmniEngine] Stage %s engine startup completed", metadata.stage_id)
             assert started_stage is not None
             return started_stage
         except Exception:
@@ -444,6 +446,9 @@ class AsyncOmniEngine:
         )
 
         prepare_engine_environment()
+        from vllm_omni.platforms import current_omni_platform
+
+        device_control_env = current_omni_platform.device_control_env_var
         omni_transfer_config = load_omni_transfer_config_for_model(self.model, self.config_path)
 
         try:
@@ -466,15 +471,23 @@ class AsyncOmniEngine:
                     omni_kv_connector = resolve_omni_kv_config_for_stage(omni_transfer_config, stage_id)
 
                     if metadata.stage_type == "diffusion":
-                        setup_stage_devices(stage_id, metadata.runtime_cfg)
-                        omni_conn_cfg, omni_from, omni_to = omni_kv_connector
-                        if omni_conn_cfg:
-                            from vllm_omni.entrypoints.utils import inject_omni_kv_config
+                        with llm_stage_launch_lock:
+                            previous_visible_devices = os.environ.get(device_control_env)
+                            try:
+                                setup_stage_devices(stage_id, metadata.runtime_cfg)
+                                omni_conn_cfg, omni_from, omni_to = omni_kv_connector
+                                if omni_conn_cfg:
+                                    from vllm_omni.entrypoints.utils import inject_omni_kv_config
 
-                            inject_omni_kv_config(stage_cfg, omni_conn_cfg, omni_from, omni_to)
-                        _inject_kv_stage_info(stage_cfg, stage_id)
-                        stage_clients[stage_id] = initialize_diffusion_stage(self.model, stage_cfg, metadata)
-                        logger.info("[AsyncOmniEngine] Stage %s initialized (diffusion)", stage_id)
+                                    inject_omni_kv_config(stage_cfg, omni_conn_cfg, omni_from, omni_to)
+                                _inject_kv_stage_info(stage_cfg, stage_id)
+                                stage_clients[stage_id] = initialize_diffusion_stage(self.model, stage_cfg, metadata)
+                                logger.info("[AsyncOmniEngine] Stage %s initialized (diffusion)", stage_id)
+                            finally:
+                                if previous_visible_devices is None:
+                                    current_omni_platform.unset_device_control_env_var()
+                                else:
+                                    current_omni_platform.set_device_control_env_var(previous_visible_devices)
                         continue
 
                     llm_stage_ids.append(stage_id)

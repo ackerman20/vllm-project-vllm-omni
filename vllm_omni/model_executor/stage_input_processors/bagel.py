@@ -61,19 +61,6 @@ def expand_cfg_prompts(
 
     neg_prompt = _get_negative_prompt(prompt, sampling_params)
 
-    if "image" in modalities:
-        neg_prompt_dict = {
-            "prompt": neg_prompt,
-            "modalities": prompt.get("modalities", []),
-        }
-        return [
-            ExpandedPrompt(
-                prompt=neg_prompt_dict,
-                role="cfg_text",
-                request_id_suffix=CFG_TEXT_SUFFIX,
-            ),
-        ]
-
     if "img2img" in modalities:
         IMG2IMG_PLACEHOLDER = "<|fim_middle|>"
 
@@ -82,8 +69,8 @@ def expand_cfg_prompts(
             "modalities": ["img2img"],
         }
         mm_data = prompt.get("multi_modal_data")
-        if mm_data:
-            cfg_text_dict["multi_modal_data"] = mm_data
+        if mm_data and "img2img" in mm_data:
+            cfg_text_dict["multi_modal_data"] = {"img2img": mm_data["img2img"]}
 
         original_text = prompt.get("prompt", "")
         cfg_img_text = original_text.replace(IMG2IMG_PLACEHOLDER, "")
@@ -102,6 +89,19 @@ def expand_cfg_prompts(
                 prompt=cfg_img_dict,
                 role="cfg_img",
                 request_id_suffix=CFG_IMG_SUFFIX,
+            ),
+        ]
+
+    if "image" in modalities:
+        neg_prompt_dict = {
+            "prompt": neg_prompt,
+            "modalities": prompt.get("modalities", []),
+        }
+        return [
+            ExpandedPrompt(
+                prompt=neg_prompt_dict,
+                role="cfg_text",
+                request_id_suffix=CFG_TEXT_SUFFIX,
             ),
         ]
 
