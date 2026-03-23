@@ -643,10 +643,7 @@ class TestCleanupFinishedRequest(unittest.TestCase):
         host._chunk_ready_req_ids.update({active_req_id, stale_req_id})
         host._chunk_finished_req_ids.add(stale_req_id)
         host._chunk_stream_completed.add(stale_req_id)
-        host._full_payload_recv_results[stale_req_id] = {"result": True}
-        host._stage_recv_req_ids.update({active_req_id, stale_req_id})
-        host._local_stage_payload_cache[stale_req_id] = {"engine_inputs": {}}
-        host._local_request_metadata[stale_req_id] = {"prompt_len": 8}
+        host._stage_recv_req_ids.add(active_req_id)
         host._send_side_request_payload[stale_ext_id] = {"stale": True}
         host._code_prompt_token_ids[stale_ext_id] = [[1, 2, 3]]
 
@@ -664,12 +661,44 @@ class TestCleanupFinishedRequest(unittest.TestCase):
         self.assertNotIn(stale_req_id, host._chunk_ready_req_ids)
         self.assertNotIn(stale_req_id, host._chunk_finished_req_ids)
         self.assertNotIn(stale_req_id, host._chunk_stream_completed)
-        self.assertNotIn(stale_req_id, host._full_payload_recv_results)
         self.assertNotIn(stale_req_id, host._stage_recv_req_ids)
-        self.assertNotIn(stale_req_id, host._local_stage_payload_cache)
-        self.assertNotIn(stale_req_id, host._local_request_metadata)
         self.assertNotIn(stale_ext_id, host._send_side_request_payload)
         self.assertNotIn(stale_ext_id, host._code_prompt_token_ids)
+
+        host.shutdown_omni_connectors()
+
+    def test_prune_inactive_requests_keeps_recently_received_full_payload_state(self):
+        """Late bg-thread receives must survive until the scheduler catches up."""
+        host = self._make_host(stage_id=1)
+        req_id = "req-recv-race"
+        ext_id = "ext-recv-race"
+
+        host._request_ids_mapping[req_id] = ext_id
+        host._put_req_chunk[ext_id] = 1
+        host._local_stage_payload_cache[req_id] = {"engine_inputs": {"ids": [1, 2, 3]}}
+        host._local_request_metadata[req_id] = {"next_stage_prompt_len": 3}
+        host._stage_recv_req_ids.add(req_id)
+
+        pruned = host.prune_inactive_requests(set())
+
+        self.assertEqual(pruned, set())
+        self.assertIn(req_id, host._request_ids_mapping)
+        self.assertIn(req_id, host._local_stage_payload_cache)
+        self.assertIn(req_id, host._local_request_metadata)
+        self.assertIn(req_id, host._stage_recv_req_ids)
+        self.assertIn(ext_id, host._put_req_chunk)
+
+        # Once the scheduler has consumed the wake-up and the request really
+        # disappears from all protected sets, prune should clean it up.
+        host._stage_recv_req_ids.clear()
+        host._local_stage_payload_cache.clear()
+        host._local_request_metadata.clear()
+
+        pruned = host.prune_inactive_requests(set())
+
+        self.assertEqual(pruned, {req_id})
+        self.assertNotIn(req_id, host._request_ids_mapping)
+        self.assertNotIn(ext_id, host._put_req_chunk)
 
         host.shutdown_omni_connectors()
 

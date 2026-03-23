@@ -394,14 +394,14 @@ def test_sync_local_stage_payloads_skips_unknown_req_id():
         "ext-unknown": {"stale": True},
         "unknown_req": {"stale": True},
     }
-    runner._local_request_metadata = {"unknown_req": {"left_context_size": 7}}
+    runner._local_request_metadata = {}
     runner._pending_load_reqs = {}
     runner._finished_load_reqs = {"unknown_req"}
     runner._chunk_ready_req_ids = {"unknown_req"}
     runner._chunk_finished_req_ids = {"unknown_req"}
     runner._chunk_stream_completed = {"unknown_req"}
-    runner._full_payload_recv_results = {"unknown_req": {"engine_inputs": True}}
-    runner._stage_recv_req_ids = {"unknown_req"}
+    runner._full_payload_recv_results = {}
+    runner._stage_recv_req_ids = set()
     runner._get_req_chunk = {"unknown_req": 3}
     runner.model_intermediate_buffer["unknown_req"] = {"stale": True}
 
@@ -444,6 +444,31 @@ def test_sync_local_stage_payloads_keeps_pending_recv_request():
     assert runner._local_stage_payload_cache == {}
 
 
+def test_sync_local_stage_payloads_keeps_recently_received_full_payload_state():
+    runner = _make_runner(req_ids=(), hidden_size=4)
+    runner.requests = {}
+    runner._pending_load_reqs = {}
+    runner._local_stage_payload_cache = {
+        "req-1": {
+            "thinker_prefill_embeddings": torch.ones(1, 1),
+        }
+    }
+    runner._local_request_metadata = {"req-1": {"next_stage_prompt_len": 3}}
+    runner._stage_recv_req_ids = {"req-1"}
+    runner.drop_inactive_request_runtime_state = MagicMock()
+
+    OmniGPUModelRunner._sync_local_stage_payloads(runner)
+
+    runner.drop_inactive_request_runtime_state.assert_not_called()
+    assert runner._stage_recv_req_ids == {"req-1"}
+    assert runner._local_request_metadata == {"req-1": {"next_stage_prompt_len": 3}}
+    assert torch.allclose(
+        runner.model_intermediate_buffer["req-1"]["thinker_prefill_embeddings"],
+        torch.ones(1, 1),
+    )
+    assert runner._local_stage_payload_cache == {}
+
+
 def test_generation_execute_model_idle_path_keeps_connector_signals(monkeypatch):
     import vllm_omni.worker.gpu_generation_model_runner as mod
 
@@ -454,6 +479,7 @@ def test_generation_execute_model_idle_path_keeps_connector_signals(monkeypatch)
     runner.register_chunk_recv = MagicMock()
     runner.recv_full_payload_inputs = MagicMock()
     runner.cleanup_finished_request = MagicMock()
+    runner._pending_full_payload_send = {}
     runner.synchronize_input_prep = lambda: _noop_forward_context()
     runner._update_states = MagicMock()
     runner.prune_inactive_requests = MagicMock()

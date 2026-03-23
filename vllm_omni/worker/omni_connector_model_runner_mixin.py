@@ -275,17 +275,33 @@ class OmniConnectorModelRunnerMixin:
 
         active_req_ids = set(active_req_ids)
         pending_req_ids = set(getattr(self, "_pending_load_reqs", {}).keys())
+        received_req_ids = set(getattr(self, "_full_payload_recv_results", {}).keys())
+        received_req_ids.update(getattr(self, "_stage_recv_req_ids", set()))
+        received_req_ids.update(getattr(self, "_local_request_metadata", {}).keys())
         # Pending recv requests may not yet be in the caller's active set
         # (e.g. WAITING_FOR_CHUNK requests live in the coordinator's internal
         # queues, not in model runner self.requests). Protect them so that
         # legitimate waiting requests are not pruned.
+        #
+        # Likewise, a full payload can arrive on the background recv thread
+        # after the scheduler_output snapshot for the current execute_model()
+        # cycle was already materialized. Those requests may briefly live only
+        # in recv-side buffers/local cache until the next scheduler cycle wakes
+        # them up; pruning them here drops the payload before stage_recv can be
+        # published.
         active_req_ids.update(pending_req_ids)
+        active_req_ids.update(received_req_ids)
         stale_req_ids: set[str] = set()
 
         # NOTE: _pending_load_reqs is excluded from the scan list because
         # all its entries are unconditionally protected above.  The mixin
         # cannot distinguish a legitimately-waiting pending recv from an
         # orphaned one (only the coordinator/scheduler knows).
+        #
+        # Requests with freshly received full payloads / local stage payloads
+        # are also protected above. Their scheduler wake-up may lag the recv
+        # thread by one execute_model() cycle, especially when the request was
+        # added after the current scheduler_output snapshot.
         #
         # Orphaned pending recv entries (e.g. from upstream stage crash)
         # are handled by OmniSchedulingCoordinator.collect_timed_out_request_ids()

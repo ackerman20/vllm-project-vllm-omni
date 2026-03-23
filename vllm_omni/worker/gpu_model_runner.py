@@ -1075,6 +1075,15 @@ class OmniGPUModelRunner(GPUModelRunner):
             pending_load_reqs = getattr(self, "_pending_load_reqs", None)
             if isinstance(pending_load_reqs, dict):
                 protected_req_ids.update(pending_load_reqs.keys())
+            stage_recv_req_ids = getattr(self, "_stage_recv_req_ids", None)
+            if stage_recv_req_ids is not None:
+                protected_req_ids.update(stage_recv_req_ids)
+            full_payload_recv_results = getattr(self, "_full_payload_recv_results", None)
+            if isinstance(full_payload_recv_results, dict):
+                protected_req_ids.update(full_payload_recv_results.keys())
+            local_request_metadata = getattr(self, "_local_request_metadata", None)
+            if isinstance(local_request_metadata, dict):
+                protected_req_ids.update(local_request_metadata.keys())
             if hasattr(self, "prune_inactive_requests"):
                 self.prune_inactive_requests(protected_req_ids)
         if hasattr(self, "_lock"):
