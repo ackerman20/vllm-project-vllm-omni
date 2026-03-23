@@ -275,16 +275,26 @@ class OmniConnectorModelRunnerMixin:
 
         active_req_ids = set(active_req_ids)
         pending_req_ids = set(getattr(self, "_pending_load_reqs", {}).keys())
-        # A pending connector recv remains live even after the first chunk lands.
-        # The scheduler still needs the ready signal from get_omni_connector_output()
-        # before the request can transition out of WAITING_FOR_CHUNK.
+        # Pending recv requests may not yet be in the caller's active set
+        # (e.g. WAITING_FOR_CHUNK requests live in the coordinator's internal
+        # queues, not in model runner self.requests). Protect them so that
+        # legitimate waiting requests are not pruned.
         active_req_ids.update(pending_req_ids)
         stale_req_ids: set[str] = set()
 
+        # NOTE: _pending_load_reqs is excluded from the scan list because
+        # all its entries are unconditionally protected above.  The mixin
+        # cannot distinguish a legitimately-waiting pending recv from an
+        # orphaned one (only the coordinator/scheduler knows).
+        #
+        # Orphaned pending recv entries (e.g. from upstream stage crash)
+        # are handled by OmniSchedulingCoordinator.collect_timed_out_request_ids()
+        # which detects wait-time violations.  The scheduler then removes the
+        # request from its queues, sets FINISHED_ERROR, and calls _free_request()
+        # which ultimately triggers cleanup_finished_request() here.
         for attr_name in (
             "_request_ids_mapping",
             "_get_req_chunk",
-            "_pending_load_reqs",
             "_finished_load_reqs",
             "_chunk_ready_req_ids",
             "_chunk_finished_req_ids",
@@ -644,14 +654,26 @@ class OmniConnectorModelRunnerMixin:
         it -- ``get_omni_connector_output()`` is the sole consumer that
         drains and resets ``_finished_load_reqs`` at the end of each
         ``execute_model`` cycle.
+
+        Returns **shallow copies** of the cached payloads so that the
+        caller can read them without racing against the background recv
+        thread, which may concurrently mutate the live cache entries via
+        ``dict.update()``.
         """
         with self._lock:
             finished = set(self._finished_load_reqs)
-        if not finished:
-            return {}
+            if not finished:
+                return {}
+            # Snapshot the payloads under the lock to avoid racing with
+            # _poll_single_request which does existing.update(payload_data)
+            # on the same dict objects.
+            result = {}
+            for rid in finished:
+                payload = self._local_stage_payload_cache.get(rid)
+                result[rid] = dict(payload) if isinstance(payload, dict) else payload
 
         self._chunk_ready_req_ids.update(finished)
-        return {rid: self._local_stage_payload_cache.get(rid) for rid in finished}
+        return result
 
     def send_chunk(
         self,
@@ -1469,10 +1491,16 @@ class OmniConnectorModelRunnerMixin:
     # ------------------------------------------------------------------ #
 
     def _accumulate_payload(self, req_id: str, payload_data: dict[str, Any]) -> dict[str, Any]:
-        """Accumulate chunk payloads (concat tensors, extend lists)."""
+        """Accumulate chunk payloads (concat tensors, extend lists).
+
+        Returns a **shallow copy** of the accumulated state so callers
+        (e.g. ``_poll_single_request``) can store it in
+        ``_local_stage_payload_cache`` without aliasing the authoritative
+        ``_send_side_request_payload`` dict.
+        """
         if req_id not in self._send_side_request_payload:
             self._send_side_request_payload[req_id] = dict(payload_data)
-            return self._send_side_request_payload[req_id]
+            return dict(self._send_side_request_payload[req_id])
 
         origin = self._send_side_request_payload[req_id]
         merged = dict(origin)
@@ -1542,7 +1570,7 @@ class OmniConnectorModelRunnerMixin:
             merged.pop(THINKER_DECODE_TOKEN_START_KEY, None)
             merged.pop(THINKER_DECODE_TOKEN_END_KEY, None)
         self._send_side_request_payload[req_id] = merged
-        return merged
+        return dict(merged)
 
     def drop_inactive_request_runtime_state(self, req_id: str) -> None:
         """Clear inactive request state used by both the runner and mixin.
