@@ -9,7 +9,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from vllm_omni.diffusion.models.audiox._paths import insert_audiox_repo_path
+from vllm_omni.diffusion.models.audiox.utils.paths import insert_audiox_repo_path
 
 
 def load_audiox_reference_from_path(

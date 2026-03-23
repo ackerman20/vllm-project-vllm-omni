@@ -14,9 +14,17 @@ from torch import nn
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.utils import get_local_device
-from vllm_omni.diffusion.models.audiox._paths import AUDIOX_SRC_ENV, audiox_src_root, insert_audiox_repo_path
-from vllm_omni.diffusion.models.audiox.audio_io import coerce_audio_reference
-from vllm_omni.diffusion.models.audiox.video_io import coerce_video_source
+from vllm_omni.diffusion.models.audiox.utils import (
+    AUDIOX_SRC_ENV,
+    audiox_src_root,
+    coerce_audio_reference,
+    coerce_video_source,
+    insert_audiox_repo_path,
+)
+from vllm_omni.diffusion.models.audiox.patch import (
+    patch_audio_autoencoder_empty_features,
+    patch_k_diffusion_sample_dpmpp_3m_sde,
+)
 from vllm_omni.diffusion.models.interface import SupportAudioOutput
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 
@@ -166,6 +174,11 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
     # must match that length or forward fails (e.g. ``video_hidden += Temp_pos_embedding``).
     # If future checkpoints use a different duration, read from model config.
     _CLIP_SYNC_DURATION_SEC: ClassVar[float] = 10.0
+    # Sync placeholder shape is fixed in AudioX: ``proj_sync = Linear(240, out_features)`` and
+    # ``video_sync_frames.view(-1, 240)`` (see ``conditioners.py``). The middle dim must be 240, not
+    # ``duration * video_fps``; otherwise the view yields the wrong last dim (e.g. 160 vs 768) when added
+    # to ``video_hidden``. Matches upstream Gradio ``torch.zeros(1, 240, 768)``.
+    _VIDEO_SYNC_FRAME_COUNT: ClassVar[int] = 240
 
     def __init__(
         self,
@@ -203,6 +216,7 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
                 f"Failed to import AudioX Python package (is {AUDIOX_SRC_ENV} correct and is AudioX installed?)."
             ) from e
 
+        patch_k_diffusion_sample_dpmpp_3m_sde()
         self._generate_diffusion_cond = generate_diffusion_cond
         model = create_model_from_config(self._model_config)
         copy_state_dict(model, load_ckpt_state_dict(ckpt_path))
@@ -214,13 +228,21 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
         # places (e.g. T5 ``proj_out(embeddings.float())``), so mixed dtypes reach MAF gating and fail.
         # Stock AudioX inference is effectively float32; align the full module tree here.
         model.to(torch.float32)
+        sample_rate = int(self._model_config.get("sample_rate", 48000))
+        sample_size = int(self._model_config.get("sample_size", sample_rate * 10))
+        ac_samples = _audio_conditioning_input_samples(self._model_config)
+        audio_conditioning_samples = ac_samples if ac_samples is not None else sample_size
+        patch_audio_autoencoder_empty_features(
+            model,
+            audio_conditioning_samples=audio_conditioning_samples,
+            device=self.device,
+        )
         self._model = model
-        self._sample_rate = int(self._model_config.get("sample_rate", 48000))
-        self._sample_size = int(self._model_config.get("sample_size", self._sample_rate * 10))
+        self._sample_rate = sample_rate
+        self._sample_size = sample_size
         self._target_fps = int(self._model_config.get("video_fps", 5))
         self._model_type = self._model_config.get("model_type", "diffusion_cond")
-        ac_samples = _audio_conditioning_input_samples(self._model_config)
-        self._audio_conditioning_samples = ac_samples if ac_samples is not None else self._sample_size
+        self._audio_conditioning_samples = audio_conditioning_samples
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         del weights
@@ -391,8 +413,9 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
         sample_rate = self._sample_rate
         cond_dtype = self._conditioning_dtype()
 
-        clip_frames = int(round(self._CLIP_SYNC_DURATION_SEC * target_fps))
-        sync_features = torch.zeros(1, clip_frames, 768, device=device, dtype=cond_dtype)
+        sync_features = torch.zeros(
+            1, self._VIDEO_SYNC_FRAME_COUNT, 768, device=device, dtype=cond_dtype
+        )
 
         audio_prompt_list = self._audio_prompt_tensors(
             raw_prompts=list(req.prompts),
