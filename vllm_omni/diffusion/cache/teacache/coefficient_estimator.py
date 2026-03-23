@@ -1,18 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 import types
 from typing import Any
 
 import numpy as np
 import torch
 from vllm.config import LoadConfig
+from vllm.transformers_utils.config import get_hf_file_to_dict
 
 from vllm_omni.diffusion.cache.teacache.extractors import get_extractor
-from vllm_omni.diffusion.data import OmniDiffusionConfig
+from vllm_omni.diffusion.data import OmniDiffusionConfig, TransformerConfig
 from vllm_omni.diffusion.hooks import HookRegistry, ModelHook
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.models.bagel.pipeline_bagel import BagelPipeline
+from vllm_omni.diffusion.models.longcat_image.pipeline_longcat_image import LongCatImagePipeline
 
 
 class DataCollectionHook(ModelHook):
@@ -32,14 +35,15 @@ class DataCollectionHook(ModelHook):
 
     def new_forward(self, module: torch.nn.Module, *args: Any, **kwargs: Any) -> Any:
         ctx = self.extractor_fn(module, *args, **kwargs)
-        modulated_input_cpu = ctx.modulated_input.detach().cpu().numpy()
+        # NOTE: We upcast to float32 to also handle bfloat16.
+        modulated_input_cpu = ctx.modulated_input.detach().cpu().float().numpy()
 
         outputs = ctx.run_transformer_blocks()
         ctx.hidden_states = outputs[0]
         if len(outputs) > 1 and ctx.encoder_hidden_states is not None:
             ctx.encoder_hidden_states = outputs[1]
 
-        model_output_cpu = ctx.hidden_states.detach().cpu().numpy()
+        model_output_cpu = ctx.hidden_states.detach().cpu().float().numpy()
         self.current_trajectory.append((modulated_input_cpu, model_output_cpu))
 
         return ctx.postprocess(ctx.hidden_states)
@@ -55,15 +59,14 @@ class BagelAdapter:
     """Adapter for Bagel model."""
 
     @staticmethod
-    def load_pipeline(model_path: str, device: str = "cuda", dtype: torch.dtype = torch.bfloat16) -> BagelPipeline:
+    def load_pipeline(model_path: str, device: str, dtype: torch.dtype) -> BagelPipeline:
         od_config = OmniDiffusionConfig.from_kwargs(model=model_path, dtype=dtype)
         od_config.model_class_name = "BagelPipeline"
+        # No hack needed for tf_model_config since Bagel doesn't use it
 
-        pipeline = BagelPipeline(od_config=od_config)
-        loader = DiffusersPipelineLoader(LoadConfig())
-        loader.load_weights(pipeline)
-        pipeline.to(device)
-        return pipeline
+        loader = DiffusersPipelineLoader(LoadConfig(), od_config=od_config)
+        # load_model will handle dtypes / device placement, put in .eval() mode
+        return loader.load_model(od_config=od_config, load_device=device)
 
     @staticmethod
     def get_transformer(pipeline: Any) -> tuple[Any, str]:
@@ -99,8 +102,32 @@ class DefaultAdapter:
         registry.register_hook(hook._HOOK_NAME, hook)
 
 
+class LongCatAdapter(DefaultAdapter):
+    """Adapter for LongCat Image - NOTE: currently this models needs the vLLM
+    context to be correctly configured to actually run the estimation, since it
+    uses vLLM norm layers etc.
+    """
+
+    @staticmethod
+    def load_pipeline(model_path: str, device: str, dtype: torch.dtype) -> LongCatImagePipeline:
+        od_config = OmniDiffusionConfig.from_kwargs(model=model_path, dtype=dtype)
+        od_config.model_class_name = "LongCatImagePipeline"
+        # TODO (Alex): Refactor to handle tf_model_config in OmniDiffusionConfig
+        # instead of OmniDiffusion and remove the manual population here
+        tf_config_dict = get_hf_file_to_dict(
+            os.path.join("transformer", "config.json"),
+            od_config.model,
+        )
+        od_config.tf_model_config = TransformerConfig.from_dict(tf_config_dict)
+
+        loader = DiffusersPipelineLoader(LoadConfig(), od_config=od_config)
+        # load_model will handle dtypes / device placement, put in .eval() mode
+        return loader.load_model(od_config=od_config, load_device=device)
+
+
 _MODEL_ADAPTERS: dict[str, type] = {
     "Bagel": BagelAdapter,
+    "LongCat": LongCatAdapter,
 }
 
 _EPSILON = 1e-6
@@ -166,13 +193,17 @@ class TeaCacheCoefficientEstimator:
     def collect_from_prompt(self, prompt: str, **generate_kwargs):
         self.hook.start_collection()
         from vllm_omni.diffusion.request import OmniDiffusionRequest
+        from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
-        req = OmniDiffusionRequest(
-            prompt=prompt,
+        params = OmniDiffusionSamplingParams(
             num_inference_steps=generate_kwargs.get("num_inference_steps", 20),
             seed=generate_kwargs.get("seed", 42),
         )
-        self.pipeline.forward(req)
+        req = OmniDiffusionRequest(prompts=[prompt], sampling_params=params)
+        # Explicitly use inference mode to avoid gradients since we
+        # are not creating the pipeline through the model runner
+        with torch.inference_mode():
+            self.pipeline.forward(req)
         trajectory = self.hook.stop_collection()
         if trajectory:
             self.collected_data.append(trajectory)
