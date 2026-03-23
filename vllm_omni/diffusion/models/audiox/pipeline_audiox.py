@@ -14,16 +14,16 @@ from torch import nn
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.utils import get_local_device
+from vllm_omni.diffusion.models.audiox.patch import (
+    patch_audio_autoencoder_empty_features,
+    patch_k_diffusion_sample_dpmpp_3m_sde,
+)
 from vllm_omni.diffusion.models.audiox.utils import (
     AUDIOX_SRC_ENV,
     audiox_src_root,
     coerce_audio_reference,
     coerce_video_source,
     insert_audiox_repo_path,
-)
-from vllm_omni.diffusion.models.audiox.patch import (
-    patch_audio_autoencoder_empty_features,
-    patch_k_diffusion_sample_dpmpp_3m_sde,
 )
 from vllm_omni.diffusion.models.interface import SupportAudioOutput
 from vllm_omni.diffusion.request import OmniDiffusionRequest
@@ -413,9 +413,7 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
         sample_rate = self._sample_rate
         cond_dtype = self._conditioning_dtype()
 
-        sync_features = torch.zeros(
-            1, self._VIDEO_SYNC_FRAME_COUNT, 768, device=device, dtype=cond_dtype
-        )
+        sync_features = torch.zeros(1, self._VIDEO_SYNC_FRAME_COUNT, 768, device=device, dtype=cond_dtype)
 
         audio_prompt_list = self._audio_prompt_tensors(
             raw_prompts=list(req.prompts),

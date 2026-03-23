@@ -1,4 +1,4 @@
-# Multimodal-To-Audio (AudioX)
+# AudioX (multimodal-to-audio)
 
 Source: [examples/offline_inference/audiox](https://github.com/vllm-project/vllm-omni/tree/main/examples/offline_inference/audiox) — see **`README.md`** there for the full workflow.
 
