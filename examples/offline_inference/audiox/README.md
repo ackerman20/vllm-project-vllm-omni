@@ -40,7 +40,7 @@ python end2end.py run --config configs/animal.json
 | Subcommand | Purpose |
 |------------|---------|
 | `run --config PATH` | Load JSON config; download weights/assets when configured and missing; run the task list. |
-| `infer …` | Single run (same flags as the former `multimodal_to_audio.py`). |
+| `infer …` | Single-task inference (CLI flags for task, prompt, video, steps, etc.). |
 
 Examples:
 

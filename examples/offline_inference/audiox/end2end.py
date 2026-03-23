@@ -14,7 +14,7 @@ Typical flow::
 
 Or use ``./run_audiox_sample_task.sh`` (sets ``PYTHONPATH``, picks ``configs/<clip>.json``).
 
-Single-task debugging (same as legacy ``multimodal_to_audio.py``)::
+Single-task debugging::
 
     python end2end.py infer --model ./audiox_weights --task t2a --prompt "…"
 """
@@ -50,7 +50,7 @@ _FFMPEG_PEXELS_HEADERS = (
     "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36\r\n"
 )
 
-# --- Prompts (same as former audiox_sample_prompts.SAMPLE_PROMPTS_BY_CLIP) ---
+# --- Prompts for bundled animal/human clip runs (also used when env tasks are unset) ---
 SAMPLE_PROMPTS_BY_CLIP: dict[str, dict[str, str]] = {
     "animal": {
         "t2a": "Soft indoor room tone, faint fabric rustle, and gentle cat breathing or purr in a quiet home",
@@ -502,7 +502,7 @@ def _build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--skip-download-assets", action="store_true")
     pr.set_defaults(func=cmd_run)
 
-    pi = sub.add_parser("infer", help="Single inference (legacy multimodal_to_audio CLI).")
+    pi = sub.add_parser("infer", help="Single-task inference (CLI flags).")
     pi.add_argument("--model", type=str, required=True)
     pi.add_argument("--audiox-src", type=str, default="")
     pi.add_argument("--task", type=str, required=True, choices=sorted(VIDEO_TASKS | TEXT_TASKS))

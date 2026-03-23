@@ -1,6 +1,6 @@
-# AudioX (multimodal-to-audio)
+# AudioX offline inference
 
-Source: [examples/offline_inference/audiox](https://github.com/vllm-project/vllm-omni/tree/main/examples/offline_inference/audiox) — see **`README.md`** there for the full workflow.
+Source: [examples/offline_inference/audiox](https://github.com/vllm-project/vllm-omni/tree/main/examples/offline_inference/audiox) — see **`README.md`** there for the full workflow (`end2end.py`, JSON configs, shell helper).
 
 [AudioX](https://github.com/ZeyueT/AudioX) generates audio from **text**, **video**, or **text + video**, with optional **reference audio**, using the `AudioXPipeline` diffusion integration in vLLM-Omni. Three model variants are supported:
 
@@ -34,10 +34,14 @@ The example is driven by **`end2end.py`**: it can download weights from Hugging 
 
 From `examples/offline_inference/audiox/`:
 
+`run_audiox_sample_task.sh` sets `PYTHONPATH` to the vLLM-Omni repo root and runs `end2end.py run` with `configs/<AUDIOX_CLIP>.json` (default clip: `animal`). If you invoke `python end2end.py` directly, point `PYTHONPATH` at the repo root when you do not have an editable install.
+
 ```bash
+export AUDIOX_SRC=~/AudioX
 ./run_audiox_sample_task.sh
 # or
 python end2end.py run --config configs/animal.json
+python end2end.py run --config configs/human.json
 ```
 
 JSON configs under `configs/` set weight bundle paths, asset download options, clip (`animal` / `human`), and inference defaults. Weights are downloaded from Hugging Face when `model.ckpt` is missing and `download_if_missing` is true.
