@@ -4,17 +4,31 @@
 #
 # Usage:
 #   export AUDIOX_SRC=~/AudioX
-#   export AUDIOX_MODEL=/path/to/audiox_weights
-#   export AUDIOX_VIDEO=/path/to/clip.mp4   # few seconds, any common format
+#   export AUDIOX_MODEL=/path/to/audiox_weights   # or use AUDIOX_MODEL_VARIANT
+#   export AUDIOX_VIDEO=/path/to/clip.mp4
 #   ./run_six_tasks.sh
 #
-# Smallest public weights (less disk than MMDiT):
-#   python download_audiox.py --output-dir "$AUDIOX_MODEL" --small
-# You still need roughly **6 GB free** for model.ckpt (MAF) or **12 GB** for MMDiT.
+# Model variants (set AUDIOX_MODEL_VARIANT if AUDIOX_MODEL is unset):
+#   base       - HKUSTAudio/AudioX (general audio/music)
+#   maf        - HKUSTAudio/AudioX-MAF (~5.5 GB)
+#   maf-mmdit  - HKUSTAudio/AudioX-MAF-MMDiT (~11 GB, default)
+#
+# Download weights (required: --model or --repo-id):
+#   python download_audiox.py --model maf-mmdit --output-dir ./audiox_weights
+#   python download_audiox.py --model maf --output-dir ./audiox_weights_maf
+#
+# Sample videos:
+#   python download_audiox_assets.py --output-dir ./assets
+#   export AUDIOX_VIDEO=./assets/sample_animal.mp4
 
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-MODEL="${AUDIOX_MODEL:-}"
+VARIANT="${AUDIOX_MODEL_VARIANT:-maf-mmdit}"
+case "$VARIANT" in
+  maf-mmdit) DEFAULT_MODEL="$ROOT/audiox_weights" ;;
+  *)         DEFAULT_MODEL="$ROOT/audiox_weights_${VARIANT}" ;;
+esac
+MODEL="${AUDIOX_MODEL:-$DEFAULT_MODEL}"
 VIDEO="${AUDIOX_VIDEO:-}"
 SRC="${AUDIOX_SRC:-$HOME/AudioX}"
 
@@ -44,11 +58,12 @@ run() {
     --seconds-total "${AUDIOX_SECONDS:-2.0}"
 }
 
-run t2a --prompt "Short ambient cafe noise, a few seconds."
-run t2m --prompt "Brief calm piano phrase."
+# Prompts from audiox_sample_prompts.py (AudioX project page / paper)
+run t2a --prompt "Rain falling on a rooftop with distant thunder"
+run t2m --prompt "Smooth urban R&B beat with a mellow groove"
 run v2a --video-path "$VIDEO" --prompt ""
 run v2m --video-path "$VIDEO" --prompt ""
-run tv2a --prompt "Emphasize subtle background texture." --video-path "$VIDEO"
-run tv2m --prompt "Light melodic background matching the clip." --video-path "$VIDEO"
+run tv2a --prompt "Emphasize ambient sounds and subtle background texture matching the visuals" --video-path "$VIDEO"
+run tv2m --prompt "Light melodic background music matching the clip's mood" --video-path "$VIDEO"
 
 echo "Wrote WAVs under $OUT"

@@ -1,6 +1,6 @@
 # AudioX offline multimodal-to-audio
 
-This example runs [AudioX](https://github.com/ZeyueT/AudioX) (MAF + MMDiT) through vLLM-Omni’s diffusion stage, same idea as DreamID-Omni’s download + offline script pattern.
+This example runs [AudioX](https://github.com/ZeyueT/AudioX) through vLLM-Omni’s diffusion stage, same idea as DreamID-Omni’s download + offline script pattern.
 
 ## Prerequisites
 
@@ -27,20 +27,13 @@ This example runs [AudioX](https://github.com/ZeyueT/AudioX) (MAF + MMDiT) throu
 From `examples/offline_inference/audiox/`:
 
 ```bash
-python download_audiox.py --output-dir ./audiox_weights
+# Required: pass --model (or --repo-id for a custom HF id)
+python download_audiox.py --model maf-mmdit --output-dir ./audiox_weights
+python download_audiox.py --model maf --output-dir ./audiox_weights_maf
+python download_audiox.py --model base --output-dir ./audiox_weights_base
 ```
 
-Optional larger download (VAE / synchformer files when present):
-
-```bash
-python download_audiox.py --output-dir ./audiox_weights --full
-```
-
-This writes:
-
-- `config.json`, `model.ckpt` (and optional checkpoints) from Hugging Face **`HKUSTAudio/AudioX-MAF-MMDiT`** (override with `--repo-id`).
-- **`model_index.json`** with `"_class_name": "AudioXPipeline"` so Omni resolves the pipeline class.
-- **`transformer/config.json`** as `{}` so the diffusion loader accepts the bundle (custom models without a diffusers transformer config).
+Optional: fetch VAE / synchformer with `--full`. Use `--repo-id ORG/NAME` instead of `--model` for a custom mirror.
 
 ## Directory layout
 
@@ -57,18 +50,40 @@ audiox_weights/
 
 Assume `export AUDIOX_SRC=~/AudioX` and weights in `./audiox_weights`.
 
+### Sample video assets (for v2a, v2m, tv2a, tv2m)
+
+If you do not have a video clip:
+
+```bash
+python download_audiox_assets.py --output-dir ./assets
+export AUDIOX_VIDEO=./assets/sample_clip.mp4
+```
+
+Or run `./run_six_tasks.sh` after setting `AUDIOX_VIDEO` (and `AUDIOX_MODEL`, `AUDIOX_SRC`).
+
+### Sample prompts (from AudioX project page)
+
+| Task | Prompt |
+|------|--------|
+| **T2A** | Rain falling on a rooftop with distant thunder |
+| **T2M** | Smooth urban R&B beat with a mellow groove |
+| **V2A** | (empty — video only) |
+| **V2M** | (empty — video only) |
+| **TV2A** | Emphasize ambient sounds and subtle background texture matching the visuals |
+| **TV2M** | Light melodic background music matching the clip's mood |
+
 **T2A — text → audio**
 
 ```bash
 python multimodal_to_audio.py --model ./audiox_weights --task t2a \
-  --prompt "A busy city street with horns and footsteps."
+  --prompt "Rain falling on a rooftop with distant thunder"
 ```
 
 **T2M — text → music**
 
 ```bash
 python multimodal_to_audio.py --model ./audiox_weights --task t2m \
-  --prompt "Uplifting electronic dance music with a steady beat."
+  --prompt "Smooth urban R&B beat with a mellow groove"
 ```
 
 **V2A — video → audio**
@@ -89,7 +104,7 @@ python multimodal_to_audio.py --model ./audiox_weights --task v2m \
 
 ```bash
 python multimodal_to_audio.py --model ./audiox_weights --task tv2a \
-  --prompt "Emphasize subtle wind and distant traffic." \
+  --prompt "Emphasize ambient sounds and subtle background texture matching the visuals" \
   --video-path /path/to/video.mp4
 ```
 
@@ -97,7 +112,7 @@ python multimodal_to_audio.py --model ./audiox_weights --task tv2a \
 
 ```bash
 python multimodal_to_audio.py --model ./audiox_weights --task tv2m \
-  --prompt "Cinematic orchestral score matching the action." \
+  --prompt "Light melodic background music matching the clip's mood" \
   --video-path /path/to/video.mp4
 ```
 
@@ -120,5 +135,5 @@ Useful flags: `--seconds-total`, `--seconds-start`, `--num-inference-steps`, `--
 ## Troubleshooting
 
 - **`Failed to import AudioX Python package`**: fix `AUDIOX_SRC` / `--audiox-src` and run `pip install -e .` in the AudioX repo.
-- **Missing `transformer/config.json`**: re-run `download_audiox.py` or create `transformer/config.json` containing `{}`.
+- **Missing `transformer/config.json`**: re-run `download_audiox.py --model …` (or `--repo-id …`) or create `transformer/config.json` containing `{}`.
 - **Task / input errors**: `tv2a` / `tv2m` require a **non-empty** `--prompt`; `v2a` / `v2m` / `tv2a` / `tv2m` require **`--video-path`**.

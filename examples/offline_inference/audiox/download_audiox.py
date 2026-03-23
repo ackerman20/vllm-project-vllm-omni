@@ -3,15 +3,18 @@
 
 """Download AudioX weights from Hugging Face and lay them out for vLLM-Omni.
 
-Creates ``model_index.json`` (``_class_name``: ``AudioXPipeline``) and an empty
-``transformer/config.json`` so :class:`~vllm_omni.entrypoints.async_omni_diffusion.AsyncOmniDiffusion`
-can resolve the pipeline the same way as other diffusers-style bundles.
+You must pass **either** ``--model`` (``base`` | ``maf`` | ``maf-mmdit``) **or**
+``--repo-id`` (full Hugging Face model id). Creates ``model_index.json`` and
+``transformer/config.json`` so the diffusion loader resolves ``AudioXPipeline``.
 
 Example::
 
-    python download_audiox.py --output-dir ./audiox_weights
-    # Smaller checkpoint (~5.5 GB instead of ~11 GB for model.ckpt):
-    python download_audiox.py --output-dir ./audiox_weights --small
+    python download_audiox.py --model maf-mmdit --output-dir ./audiox_weights
+    python download_audiox.py --model maf --output-dir ./audiox_weights_maf
+    python download_audiox.py --model base --output-dir ./audiox_weights_base
+
+    # Or any Hugging Face repo id:
+    python download_audiox.py --repo-id HKUSTAudio/AudioX-MAF-MMDiT --output-dir ./audiox_weights
 """
 
 from __future__ import annotations
@@ -24,10 +27,15 @@ from pathlib import Path
 
 from huggingface_hub import snapshot_download
 
-# Full MAF+MMDiT checkpoint (~11 GB model.ckpt on HF).
-DEFAULT_REPO = "HKUSTAudio/AudioX-MAF-MMDiT"
-# Smaller MAF-only checkpoint (~5.5 GB model.ckpt). Same `config.json` shape; use when disk is tight.
-SMALL_REPO = "HKUSTAudio/AudioX-MAF"
+# Three model variants on Hugging Face:
+# - base: general audio and music generation
+# - maf: Multi-modal Adaptive Fusion (MAF) module
+# - maf-mmdit: MAF + MMDiT (best quality)
+REPO_BY_MODEL = {
+    "base": "HKUSTAudio/AudioX",
+    "maf": "HKUSTAudio/AudioX-MAF",
+    "maf-mmdit": "HKUSTAudio/AudioX-MAF-MMDiT",
+}
 
 
 def timed_download(repo_id: str, local_dir: str, *, allow_patterns: list[str] | None) -> None:
@@ -63,23 +71,28 @@ def write_bundle_metadata(output_dir: str) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Download AudioX MAF+MMDiT weights for vLLM-Omni.")
+    parser = argparse.ArgumentParser(
+        description="Download AudioX weights for vLLM-Omni. Requires --model or --repo-id."
+    )
     parser.add_argument(
         "--output-dir",
         type=str,
         default="./audiox_weights",
         help="Directory to store weights and bundle metadata (default: ./audiox_weights).",
     )
-    parser.add_argument(
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument(
+        "--model",
+        type=str,
+        choices=list(REPO_BY_MODEL),
+        metavar="NAME",
+        help="AudioX variant: base, maf (~5.5 GB), or maf-mmdit (~11 GB). Maps to HKUSTAudio repos.",
+    )
+    source.add_argument(
         "--repo-id",
         type=str,
-        default=None,
-        help=f"Hugging Face model repo (default: {DEFAULT_REPO}, or {SMALL_REPO} if --small).",
-    )
-    parser.add_argument(
-        "--small",
-        action="store_true",
-        help=f"Download {SMALL_REPO} (~5.5 GB ckpt) instead of {DEFAULT_REPO} (~11 GB ckpt).",
+        metavar="ORG/NAME",
+        help="Full Hugging Face model id (use instead of --model for custom mirrors).",
     )
     parser.add_argument(
         "--full",
@@ -88,9 +101,7 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    repo_id = args.repo_id
-    if repo_id is None:
-        repo_id = SMALL_REPO if args.small else DEFAULT_REPO
+    repo_id = args.repo_id if args.repo_id is not None else REPO_BY_MODEL[args.model]
 
     output_dir = os.path.abspath(args.output_dir)
     os.makedirs(output_dir, exist_ok=True)
