@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# AudioX offline sample: set PYTHONPATH, pick Python, run end2end.py with a JSON config.
+#
+# Prerequisites:
+#   - vLLM-Omni with diffusion
+#   - git clone https://github.com/ZeyueT/AudioX && pip install -e .
+#
+# Usage:
+#   export AUDIOX_SRC=~/AudioX
+#   ./run_audiox_sample_task.sh
+#
+# Config selection (default: configs/<AUDIOX_CLIP>.json):
+#   export AUDIOX_CLIP=animal    # or human
+#   export AUDIOX_CONFIG="$PWD/configs/human.json"   # overrides clip-based path
+#
+# Weights (optional overrides):
+#   export AUDIOX_MODEL=/path/to/bundle     # skip HF download; use this directory
+#   export AUDIOX_MODEL_VARIANT=maf-mmdit   # when AUDIOX_MODEL unset: hf_model + ./audiox_weights[_suffix]
+#   # Variants: base | maf | maf-mmdit (default maf-mmdit → ./audiox_weights)
+#
+# Tasks (default: all six, from config unless overridden):
+#   export AUDIOX_TASKS="t2a,t2m,v2a,v2m,tv2a,tv2m"
+#   export AUDIOX_TASKS_FILE=./my_tasks.txt
+#
+# Other env (see README.md):
+#   AUDIOX_VIDEO, AUDIOX_STEPS, AUDIOX_SECONDS, AUDIOX_OUT_DIR, AUDIOX_TASK_OUTPUT_ROOT,
+#   AUDIOX_PR_MODEL_SLUG, AUDIOX_ASSETS_DIR
+#
+# Python: repo .venv when present, else python3. Override: export AUDIOX_PYTHON=/path/to/python
+
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$ROOT/../../.." && pwd)"
+export PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:$PYTHONPATH}"
+
+if [[ -n "${AUDIOX_PYTHON:-}" ]]; then
+  PYTHON="$AUDIOX_PYTHON"
+elif [[ -x "${REPO_ROOT}/.venv/bin/python" ]]; then
+  PYTHON="${REPO_ROOT}/.venv/bin/python"
+else
+  PYTHON="python3"
+fi
+
+CLIP="${AUDIOX_CLIP:-animal}"
+CONFIG="${AUDIOX_CONFIG:-$ROOT/configs/${CLIP}.json}"
+if [[ ! -f "$CONFIG" ]]; then
+  echo "Config not found: $CONFIG (set AUDIOX_CONFIG or AUDIOX_CLIP=animal|human)" >&2
+  exit 1
+fi
+
+SRC="${AUDIOX_SRC:-$HOME/AudioX}"
+if [[ ! -d "$SRC" ]]; then
+  echo "AudioX clone not found at $SRC — set AUDIOX_SRC." >&2
+  exit 1
+fi
+export AUDIOX_SRC="$SRC"
+
+exec "$PYTHON" "$ROOT/end2end.py" run --config "$CONFIG"
