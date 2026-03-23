@@ -164,6 +164,7 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
     # ``CLIPWithSyncWithEmptyFeatureConditioner`` hard-codes ``duration = 10`` (seconds) and a positional
     # embedding of length ``duration * video_fps`` (see ``audiox/models/conditioners.py``). Video tensors
     # must match that length or forward fails (e.g. ``video_hidden += Temp_pos_embedding``).
+    # If future checkpoints use a different duration, read from model config.
     _CLIP_SYNC_DURATION_SEC: ClassVar[float] = 10.0
 
     def __init__(
@@ -392,7 +393,8 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
         sample_rate = self._sample_rate
         cond_dtype = self._conditioning_dtype()
 
-        sync_features = torch.zeros(1, 240, 768, device=device, dtype=cond_dtype)
+        clip_frames = int(round(self._CLIP_SYNC_DURATION_SEC * target_fps))
+        sync_features = torch.zeros(1, clip_frames, 768, device=device, dtype=cond_dtype)
 
         audio_prompt_list = self._audio_prompt_tensors(
             raw_prompts=list(req.prompts),
