@@ -1,11 +1,5 @@
 """
-Online serving E2E for NextStep-1.1 text-to-image (RFC #1832).
-
-Mirrors the structure of ``test_flux2_expansion.py`` on main: ``OmniServer`` +
-``OpenAIClientHandler.send_diffusion_request`` + ``assert_diffusion_response``.
-
-NextStep does not support Cache-DiT / Ulysses / FP8 like FLUX.2-klein; we use
-tensor parallel (TP=2) and VAE memory flags so the server fits multi-L4 hosts.
+Online serving E2E for NextStep-1.1 text-to-image (tensor parallel, VAE slicing/tiling).
 """
 
 import os
