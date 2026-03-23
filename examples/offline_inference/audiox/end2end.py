@@ -3,12 +3,11 @@
 """
 End-to-end AudioX offline example: Hugging Face weight download, sample video assets, and Omni inference.
 
-Weights are fetched from **Hugging Face** (same repos as ``HKUSTAudio/AudioX*``). The upstream
-**AudioX Python package** still comes from a local clone (``pip install -e .``) — set ``AUDIOX_SRC``.
+Weights are fetched from **Hugging Face** (same repos as ``HKUSTAudio/AudioX*``). Inference code is
+inlined under ``vllm_omni.diffusion.models.audiox`` (no separate AudioX clone).
 
 Typical flow::
 
-    export AUDIOX_SRC=~/AudioX
     cd examples/offline_inference/audiox
     python end2end.py run --config configs/animal.json
 
@@ -34,7 +33,7 @@ import torch
 
 ROOT = Path(__file__).resolve().parent
 
-# --- Hugging Face model ids (weights only; code still from AudioX clone) ---
+# --- Hugging Face model ids (weights only) ---
 REPO_BY_MODEL: dict[str, str] = {
     "base": "HKUSTAudio/AudioX",
     "maf": "HKUSTAudio/AudioX-MAF",
@@ -164,15 +163,6 @@ def load_run_config(path: Path) -> dict[str, Any]:
         return json.load(f)
 
 
-def _resolve_audiox_src(cli_or_cfg: str) -> str:
-    if cli_or_cfg.strip():
-        return os.path.abspath(os.path.expanduser(cli_or_cfg.strip()))
-    env = os.environ.get("AUDIOX_SRC", "").strip()
-    if env:
-        return os.path.abspath(os.path.expanduser(env))
-    return os.path.expanduser("~/AudioX")
-
-
 def _save_audio(audio_data: np.ndarray, output_path: str, sample_rate: int) -> None:
     try:
         import soundfile as sf
@@ -190,7 +180,6 @@ def _save_audio(audio_data: np.ndarray, output_path: str, sample_rate: int) -> N
 def run_single_inference(
     *,
     model_dir: str,
-    audiox_src: str,
     task: str,
     prompt: str,
     video_path: str,
@@ -209,13 +198,6 @@ def run_single_inference(
     from vllm_omni.entrypoints.omni import Omni
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
     from vllm_omni.platforms import current_omni_platform
-
-    os.environ["AUDIOX_SRC"] = audiox_src
-    if not os.path.isdir(audiox_src):
-        raise SystemExit(
-            f"AudioX source directory not found: {audiox_src!r}\n"
-            "Clone https://github.com/ZeyueT/AudioX, pip install -e ., set AUDIOX_SRC."
-        )
 
     task = task.lower()
     if task in TEXT_TASKS and not str(prompt).strip():
@@ -413,8 +395,6 @@ def cmd_run(args: argparse.Namespace) -> None:
             if not vp.is_file():
                 raise SystemExit(f"Video required but missing: {video_path}")
 
-    audiox_src = _resolve_audiox_src(str(cfg.get("audiox_src") or ""))
-
     model_slug = os.environ.get("AUDIOX_PR_MODEL_SLUG", "").strip() or r.get("model_slug")
     if not model_slug:
         model_slug = hf_model
@@ -451,7 +431,6 @@ def cmd_run(args: argparse.Namespace) -> None:
         vid_arg = video_path if task in VIDEO_TASKS else ""
         run_single_inference(
             model_dir=str(weights_dir),
-            audiox_src=audiox_src,
             task=task,
             prompt=prompt,
             video_path=vid_arg,
@@ -471,10 +450,8 @@ def cmd_run(args: argparse.Namespace) -> None:
 
 
 def cmd_infer(args: argparse.Namespace) -> None:
-    src = _resolve_audiox_src(args.audiox_src or "")
     run_single_inference(
         model_dir=args.model,
-        audiox_src=src,
         task=args.task,
         prompt=args.prompt,
         video_path=args.video_path,
@@ -504,7 +481,6 @@ def _build_parser() -> argparse.ArgumentParser:
 
     pi = sub.add_parser("infer", help="Single-task inference (CLI flags).")
     pi.add_argument("--model", type=str, required=True)
-    pi.add_argument("--audiox-src", type=str, default="")
     pi.add_argument("--task", type=str, required=True, choices=sorted(VIDEO_TASKS | TEXT_TASKS))
     pi.add_argument("--prompt", type=str, default="")
     pi.add_argument("--negative-prompt", type=str, default="")

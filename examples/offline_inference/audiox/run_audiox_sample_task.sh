@@ -2,11 +2,9 @@
 # AudioX offline sample: set PYTHONPATH, pick Python, run end2end.py with a JSON config.
 #
 # Prerequisites:
-#   - vLLM-Omni with diffusion
-#   - git clone https://github.com/ZeyueT/AudioX && pip install -e .
+#   - vLLM-Omni with diffusion (AudioX code is vendored under vllm_omni)
 #
 # Usage:
-#   export AUDIOX_SRC=~/AudioX
 #   ./run_audiox_sample_task.sh
 #
 # Config selection (default: configs/<AUDIOX_CLIP>.json):
@@ -47,12 +45,5 @@ if [[ ! -f "$CONFIG" ]]; then
   echo "Config not found: $CONFIG (set AUDIOX_CONFIG or AUDIOX_CLIP=animal|human)" >&2
   exit 1
 fi
-
-SRC="${AUDIOX_SRC:-$HOME/AudioX}"
-if [[ ! -d "$SRC" ]]; then
-  echo "AudioX clone not found at $SRC — set AUDIOX_SRC." >&2
-  exit 1
-fi
-export AUDIOX_SRC="$SRC"
 
 exec "$PYTHON" "$ROOT/end2end.py" run --config "$CONFIG"

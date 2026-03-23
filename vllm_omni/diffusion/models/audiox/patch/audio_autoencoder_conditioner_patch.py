@@ -27,8 +27,8 @@ def patch_audio_autoencoder_empty_features(
     device: torch.device,
 ) -> None:
     """Resize ``empty_audio_feat`` on each ``AudioAutoencoderConditioner`` to match encoded latents."""
-    from audiox.inference.utils import set_audio_channels
-    from audiox.models.conditioners import AudioAutoencoderConditioner
+    from vllm_omni.diffusion.models.audiox.inference.utils import set_audio_channels
+    from vllm_omni.diffusion.models.audiox.models.conditioners import AudioAutoencoderConditioner
 
     for module in model.modules():
         if not isinstance(module, AudioAutoencoderConditioner):

@@ -14,6 +14,9 @@ from einops.layers.torch import Rearrange
 from torch import Tensor
 from torch.nn import Module, ModuleList
 
+from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
+from vllm_omni.diffusion.attention.layer import Attention as DiffusionAttention
+
 
 class RMSNorm(nn.Module):
     def __init__(self, dim: int):
@@ -39,21 +42,18 @@ class FeedForward(nn.Module):
 
 
 class Attend(nn.Module):
+    """Explicit einsum attention for the logit-softclamp path (no Flash/Sage; those use ``DiffusionAttention``)."""
+
     def __init__(
         self,
-        flash: bool = False,
         softclamp_logits: bool = False,
         logit_softclamp_value: float = 50.0,
     ):
         super().__init__()
-        self.flash = flash and hasattr(F, "scaled_dot_product_attention")
         self.softclamp_logits = softclamp_logits
         self.logit_softclamp_value = logit_softclamp_value
 
     def forward(self, q: Tensor, k: Tensor, v: Tensor, mask: Tensor | None = None):
-        if self.flash:
-            return F.scaled_dot_product_attention(q, k, v, attn_mask=None, is_causal=False), None
-
         scale = q.shape[-1] ** -0.5
         sim = torch.einsum("b h i d, b h j d -> b h i j", q, k) * scale
 
@@ -136,7 +136,6 @@ class JointAttention(Module):
         dim_head: int = 64,
         heads: int = 8,
         qk_rmsnorm: bool = False,
-        flash: bool = False,
         softclamp: bool = False,
         softclamp_value: float = 50.0,
         attend_kwargs: dict | None = None,
@@ -153,12 +152,25 @@ class JointAttention(Module):
 
         self.split_heads = Rearrange("b n (qkv h d) -> qkv b h n d", h=heads, qkv=3)
 
-        self.attend = Attend(
-            flash=flash,
-            softclamp_logits=softclamp,
-            logit_softclamp_value=softclamp_value,
-            **attend_kwargs,
-        )
+        # Logit soft-clamp is not implemented in diffusion attention backends; keep the upstream path.
+        self._use_legacy_attend = softclamp
+        if softclamp:
+            _allowed_attend = {"softclamp_logits", "logit_softclamp_value"}
+            _ak = {k: v for k, v in attend_kwargs.items() if k in _allowed_attend}
+            self.attend = Attend(
+                **_ak,
+                softclamp_logits=True,
+                logit_softclamp_value=softclamp_value,
+            )
+            self.diffusion_attn = None
+        else:
+            self.attend = None
+            self.diffusion_attn = DiffusionAttention(
+                num_heads=heads,
+                head_size=dim_head,
+                softmax_scale=dim_head**-0.5,
+                causal=False,
+            )
 
         self.merge_heads = Rearrange("b h n d -> b n (h d)")
 
@@ -210,7 +222,18 @@ class JointAttention(Module):
 
         q, k, v = all_qkvs
 
-        outs, *_ = self.attend(q, k, v, mask=all_masks)
+        if self._use_legacy_attend:
+            outs, *_ = self.attend(q, k, v, mask=all_masks)
+        else:
+            # DiffusionAttention expects (batch, seq, heads, head_dim); packed mask [B, seq_k] matches SDPA broadcast_k.
+            q_bsn = q.transpose(1, 2)
+            k_bsn = k.transpose(1, 2)
+            v_bsn = v.transpose(1, 2)
+            attn_metadata = None
+            if all_masks is not None and not bool(torch.all(all_masks)):
+                attn_metadata = AttentionMetadata(attn_mask=all_masks)
+            outs = self.diffusion_attn(q_bsn, k_bsn, v_bsn, attn_metadata=attn_metadata)
+            outs = outs.transpose(1, 2)
 
         outs = self.merge_heads(outs)
         outs = unpack(outs, packed_shape, "b * d")
@@ -233,7 +256,6 @@ class MMDiTBlock(Module):
         dim_head: int = 64,
         heads: int = 8,
         qk_rmsnorm: bool = False,
-        flash_attn: bool = False,
         num_residual_streams: int = 1,
         ff_kwargs: dict | None = None,
     ):
@@ -280,7 +302,6 @@ class MMDiTBlock(Module):
             dim_inputs=(dim_text, dim_image),
             dim_head=dim_head,
             heads=heads,
-            flash=flash_attn,
         )
 
         self.text_ff = FeedForward(dim_text, **ff_kwargs)
@@ -382,6 +403,10 @@ class MMDiT(Module):
         **block_kwargs,
     ):
         super().__init__()
+        block_kwargs = dict(block_kwargs)
+        # Deprecated: attention backend is chosen by diffusion config / forward context.
+        block_kwargs.pop("flash_attn", None)
+        block_kwargs.pop("flash", None)
 
         self.expand_streams, self.reduce_streams = HyperConnections.get_expand_reduce_stream_functions(
             num_residual_streams, disable=num_residual_streams == 1

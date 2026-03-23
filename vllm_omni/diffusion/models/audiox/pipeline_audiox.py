@@ -18,13 +18,7 @@ from vllm_omni.diffusion.models.audiox.patch import (
     patch_audio_autoencoder_empty_features,
     patch_k_diffusion_sample_dpmpp_3m_sde,
 )
-from vllm_omni.diffusion.models.audiox.utils import (
-    AUDIOX_SRC_ENV,
-    audiox_src_root,
-    coerce_audio_reference,
-    coerce_video_source,
-    insert_audiox_repo_path,
-)
+from vllm_omni.diffusion.models.audiox.utils import coerce_audio_reference, coerce_video_source
 from vllm_omni.diffusion.models.interface import SupportAudioOutput
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 
@@ -165,7 +159,9 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
     Reference audio: ``extra_args["audio_path"]`` / ``["audio_paths"]``, ``audiox_audio_path`` on sampling
     params, or ``OmniDiffusionConfig.audiox_reference_audio_path`` (CLI ``--audiox-reference-audio-path``).
 
-    Requires ``AUDIOX_SRC`` and ``od_config.model`` (``config.json`` + ``model.ckpt`` or ``model_index.json``).
+    Requires ``od_config.model`` (``config.json`` + ``model.ckpt`` or ``model_index.json``) and
+    third-party Python deps used by the inlined AudioX modules under this package
+    (``inference/``, ``models/``, ``training/``, ``data/``).
     """
 
     support_audio_output: ClassVar[bool] = True
@@ -204,16 +200,15 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
             self._model_config: dict[str, Any] = json.load(f)
         _resolve_audiox_rel_ckpt_paths(self._model_config, self._model_root)
 
-        audiox_src_root()
-        insert_audiox_repo_path()
         try:
-            from audiox.inference.generation import generate_diffusion_cond
-            from audiox.models.factory import create_model_from_config
-            from audiox.models.utils import load_ckpt_state_dict
-            from audiox.training.utils import copy_state_dict
+            from vllm_omni.diffusion.models.audiox.inference.generation import generate_diffusion_cond
+            from vllm_omni.diffusion.models.audiox.models.factory import create_model_from_config
+            from vllm_omni.diffusion.models.audiox.models.utils import load_ckpt_state_dict
+            from vllm_omni.diffusion.models.audiox.training.utils import copy_state_dict
         except ImportError as e:
             raise RuntimeError(
-                f"Failed to import AudioX Python package (is {AUDIOX_SRC_ENV} correct and is AudioX installed?)."
+                "Failed to import inlined AudioX modules under vllm_omni.diffusion.models.audiox "
+                "(missing files or unsatisfied optional dependencies?)."
             ) from e
 
         patch_k_diffusion_sample_dpmpp_3m_sde()

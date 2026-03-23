@@ -1,5 +1,4 @@
 {
-  "audiox_src": "",
   "weights": {
     "hf_model": "maf-mmdit",
     "local_dir": "audiox_weights",

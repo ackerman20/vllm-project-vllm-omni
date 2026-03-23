@@ -9,8 +9,6 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from vllm_omni.diffusion.models.audiox.utils.paths import insert_audiox_repo_path
-
 
 def load_audiox_reference_from_path(
     path: str,
@@ -18,11 +16,18 @@ def load_audiox_reference_from_path(
     seconds_start: float,
     seconds_total: float,
 ) -> torch.Tensor:
-    """Load and crop/pad stereo waveform like AudioX Gradio (requires ``torchaudio``)."""
-    insert_audiox_repo_path()
-    from audiox.data.utils import load_and_process_audio
+    """Load and crop/pad waveform like upstream ``load_and_process_audio`` (requires ``torchaudio``)."""
+    import torchaudio
 
-    return load_and_process_audio(path, sample_rate, seconds_start, seconds_total)
+    audio_tensor, _sr = torchaudio.load(path)
+    start_index = int(sample_rate * seconds_start)
+    target_length = int(sample_rate * seconds_total)
+    end_index = start_index + target_length
+    audio_tensor = audio_tensor[:, start_index:end_index]
+    if audio_tensor.shape[1] < target_length:
+        pad_length = target_length - audio_tensor.shape[1]
+        audio_tensor = F.pad(audio_tensor, (pad_length, 0))
+    return audio_tensor
 
 
 def tensor_to_reference_audio(

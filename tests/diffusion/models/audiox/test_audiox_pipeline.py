@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
-import os
 from unittest import mock
 
 import pytest
@@ -130,18 +129,11 @@ def test_audiox_pipeline_tv2_requires_video():
         )
 
 
-def test_audiox_pipeline_requires_audiox_src(tmp_path):
-    from vllm_omni.diffusion.data import OmniDiffusionConfig
+def test_audiox_inference_module_importable_without_external_audiox():
+    """Regression: AudioX inference lives under ``vllm_omni.diffusion.models.audiox``."""
+    from vllm_omni.diffusion.models.audiox.inference import generation
 
-    (tmp_path / "config.json").write_text("{}")
-    (tmp_path / "model.ckpt").write_bytes(b"")
-
-    cfg = OmniDiffusionConfig(model=str(tmp_path), model_class_name="AudioXPipeline")
-    with mock.patch.dict(os.environ, {"AUDIOX_SRC": ""}):
-        with pytest.raises(RuntimeError, match="AUDIOX_SRC"):
-            from vllm_omni.diffusion.models.audiox.pipeline_audiox import AudioXPipeline
-
-            AudioXPipeline(od_config=cfg)
+    assert hasattr(generation, "generate_diffusion_cond")
 
 
 @pytest.mark.parametrize("task", AUDIOX_TASKS)
@@ -330,16 +322,9 @@ def test_omni_diffusion_sampling_params_has_audiox_fields():
 
 def test_audiox_pipeline_init_promotes_inner_model_to_float32(tmp_path, monkeypatch):
     """Regression: full ``model.to(torch.float32)`` so MAF / T5 paths do not mix bf16 vs fp32."""
-    pytest.importorskip("audiox")
-    import audiox.models.factory as audiox_factory
-    import audiox.models.utils as audiox_model_utils
-    import audiox.training.utils as audiox_training_utils
-
-    audiox_root = os.environ.get("AUDIOX_SRC", "/root/AudioX")
-    if not os.path.isdir(os.path.join(audiox_root, "audiox")):
-        pytest.skip("AUDIOX_SRC not set or invalid (need audiox package directory)")
-
-    monkeypatch.setenv("AUDIOX_SRC", audiox_root)
+    import vllm_omni.diffusion.models.audiox.models.factory as audiox_factory
+    import vllm_omni.diffusion.models.audiox.models.utils as audiox_model_utils
+    import vllm_omni.diffusion.models.audiox.training.utils as audiox_training_utils
 
     monkeypatch.setattr(
         audiox_factory,
