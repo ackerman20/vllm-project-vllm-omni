@@ -68,7 +68,7 @@ The following table shows which models are currently supported by parallelism me
 
 | Model | Model Identifier | Ulysses-SP | Ring-Attention | Tensor-Parallel | HSDP | VAE-Patch-Parallel |
 |-------|------------------|:----------:|:--------------:|:---------------:|:----:|:------------------:|
-| **AudioX** | `HKUSTAudio/AudioX-MAF-MMDiT` | ❌ | ❌ | ❌ | ❌ | ❌ |
+| **AudioX** | `HKUSTAudio/AudioX`, `HKUSTAudio/AudioX-MAF`, `HKUSTAudio/AudioX-MAF-MMDiT` | ❌ | ❌ | ❌ | ❌ | ❌ |
 
 ### Tensor Parallelism
 

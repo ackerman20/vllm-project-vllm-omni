@@ -86,10 +86,10 @@ The following table shows which models are currently supported by each accelerat
 
 | Model | Model Identifier | TeaCache | Cache-DiT | Ulysses-SP | Ring-Attention | CFG-Parallel | HSDP | VAE-Patch-Parallel |
 |-------|------------------|:--------:|:---------:|:----------:|:--------------:|:------------:|:----:|:------------------:|
-| **AudioX** | `HKUSTAudio/AudioX-MAF-MMDiT` | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| **AudioX** | `HKUSTAudio/AudioX`, `HKUSTAudio/AudioX-MAF`, `HKUSTAudio/AudioX-MAF-MMDiT` | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 
 !!! note "AudioX acceleration"
-    **Not supported yet** for `AudioXPipeline`: cache backends, sequence/CFG/tensor/VAE parallelism, and HSDP are not validated or wired for this model. The table uses ❌ until a path is implemented and tested; ✅ will appear only when a feature is explicitly supported.
+    **Not supported yet** for `AudioXPipeline` (all three variants): cache backends, sequence/CFG/tensor/VAE parallelism, and HSDP are not validated or wired. The table uses ❌ until a path is implemented and tested; ✅ will appear only when a feature is explicitly supported.
 
 ### Quantization
 
@@ -98,7 +98,7 @@ The following table shows which models are currently supported by each accelerat
 | **Qwen-Image** | `Qwen/Qwen-Image` | ✅ | ✅ |
 | **Qwen-Image-2512** | `Qwen/Qwen-Image-2512` | ✅ | ✅ |
 | **Z-Image** | `Tongyi-MAI/Z-Image-Turbo` | ✅ | ✅ |
-| **AudioX** | `HKUSTAudio/AudioX-MAF-MMDiT` | ❌ | ❌ |
+| **AudioX** | `HKUSTAudio/AudioX`, `HKUSTAudio/AudioX-MAF`, `HKUSTAudio/AudioX-MAF-MMDiT` | ❌ | ❌ |
 
 
 ## Performance Benchmarks

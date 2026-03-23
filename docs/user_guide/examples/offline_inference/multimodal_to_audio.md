@@ -2,7 +2,15 @@
 
 Source: <https://github.com/vllm-project/vllm-omni/tree/main/examples/offline_inference/audiox>.
 
-[AudioX](https://github.com/ZeyueT/AudioX) (MAF + MMDiT) generates audio from **text**, **video**, or **text + video**, with optional **reference audio**, using the `AudioXPipeline` diffusion integration in vLLM-Omni. The flow matches other offline bundles: download weights, add `model_index.json`, then run a small `Omni()` driver script.
+[AudioX](https://github.com/ZeyueT/AudioX) generates audio from **text**, **video**, or **text + video**, with optional **reference audio**, using the `AudioXPipeline` diffusion integration in vLLM-Omni. Three model variants are supported:
+
+| Model | HF Repo | Description |
+|-------|---------|-------------|
+| **AudioX** | `HKUSTAudio/AudioX` | Base model for general audio and music generation |
+| **AudioX-MAF** | `HKUSTAudio/AudioX-MAF` | Model with Multi-modal Adaptive Fusion (MAF) module (~5.5 GB) |
+| **AudioX-MAF-MMDiT** | `HKUSTAudio/AudioX-MAF-MMDiT` | MAF + MMDiT, best quality (~11 GB) |
+
+The flow matches other offline bundles: download weights, add `model_index.json`, then run a small `Omni()` driver script.
 
 ## Prerequisites
 
@@ -27,16 +35,19 @@ Source: <https://github.com/vllm-project/vllm-omni/tree/main/examples/offline_in
 From `examples/offline_inference/audiox/`:
 
 ```bash
-python download_audiox.py --output-dir ./audiox_weights
+# Required: --model (or --repo-id for a custom Hugging Face id)
+python download_audiox.py --model maf-mmdit --output-dir ./audiox_weights
+python download_audiox.py --model maf --output-dir ./audiox_weights_maf
+python download_audiox.py --model base --output-dir ./audiox_weights_base
 ```
 
 Optional: also fetch `VAE.ckpt` and `synchformer_state_dict.pth` when present:
 
 ```bash
-python download_audiox.py --output-dir ./audiox_weights --full
+python download_audiox.py --model maf-mmdit --output-dir ./audiox_weights --full
 ```
 
-The helper downloads **`HKUSTAudio/AudioX-MAF-MMDiT`** by default (override with `--repo-id`) and writes **`model_index.json`** (`"_class_name": "AudioXPipeline"`) plus **`transformer/config.json`** as `{}` so the diffusion loader can resolve the bundle.
+The helper writes **`model_index.json`** (`"_class_name": "AudioXPipeline"`) plus **`transformer/config.json`** so the diffusion loader can resolve the bundle.
 
 Expected layout:
 
@@ -100,7 +111,7 @@ VRAM depends on audio length, video conditioning, and step count. Prefer **short
 ## Troubleshooting
 
 - **Import errors for `audiox`**: fix `AUDIOX_SRC` / `--audiox-src` and reinstall the upstream repo with `pip install -e .`.
-- **Missing `transformer/config.json`**: re-run `download_audiox.py` or add `transformer/config.json` containing `{}`.
+- **Missing `transformer/config.json`**: re-run `download_audiox.py --model …` (or `--repo-id …`) or add `transformer/config.json` containing `{}`.
 - **`tv2a` / `tv2m`**: require a **non-empty** `--prompt`. **`v2a` / `v2m` / `tv2a` / `tv2m`**: require **`--video-path`**.
 
 ## Example scripts
