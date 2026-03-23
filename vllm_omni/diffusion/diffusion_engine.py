@@ -63,9 +63,6 @@ class DiffusionEngine:
         """
         self.od_config = od_config
 
-        if not hasattr(self.od_config, "stage_id"):
-            setattr(self.od_config, "stage_id", 2)
-
         self.post_process_func = get_diffusion_post_process_func(od_config)
         self.pre_process_func = get_diffusion_pre_process_func(od_config)
 

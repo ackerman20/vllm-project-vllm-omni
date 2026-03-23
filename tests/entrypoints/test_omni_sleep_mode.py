@@ -93,7 +93,7 @@ async def llm_engine():
         },
     ]
     connectors = [{"src_stage_id": 0, "dst_stage_id": 1, "connector_type": "queue"}]
-    engine = AsyncOmni(model=model_name, stages=stages, connectors=connectors, init_timeout=600)
+    engine = AsyncOmni(model=model_name, stages=stages, connectors=connectors, init_timeout=600, enable_sleep_mode=True)
     yield engine
     engine.shutdown()
 
@@ -123,7 +123,7 @@ async def diffusion_engine():
             "final_output_type": "image",
         }
     ]
-    engine = AsyncOmni(model=model_name, stages=stages, init_timeout=600)
+    engine = AsyncOmni(model=model_name, stages=stages, init_timeout=600, enable_sleep_mode=True)
     yield engine
     engine.shutdown()
 

@@ -126,12 +126,10 @@ class OmniGPUWorkerBase(GPUWorker):
     def _maybe_get_memory_pool_context(self, tag: str) -> AbstractContextManager:
         v1_config_enabled = False
         if hasattr(self, "vllm_config"):
-            cache_cfg = getattr(self.vllm_config, "cache_config", None)
             model_cfg = getattr(self.vllm_config, "model_config", None)
-            v1_config_enabled = getattr(cache_cfg, "enable_sleep_mode", False) or getattr(
-                model_cfg, "enable_sleep_mode", False
-            )
-        is_sleep_enabled = v1_config_enabled or getattr(self.cache_config, "enable_sleep_mode", True)
+            v1_config_enabled = getattr(model_cfg, "enable_sleep_mode", False)
+
+        is_sleep_enabled = v1_config_enabled or getattr(self.cache_config, "enable_sleep_mode", False)
         if is_sleep_enabled:
             current_omni_platform.synchronize()
             import gc
@@ -143,9 +141,7 @@ class OmniGPUWorkerBase(GPUWorker):
             logger.info(f"[LLM Worker {self.rank}] Sleep Mode ENABLED. Activating CuMem pool for tag: {tag}")
             return allocator.use_memory_pool(tag=tag)
         else:
-            logger.warning(
-                f"[LLM Worker {self.rank}] Sleep Mode DISABLED. Ensure VLLM_OMNI_ENABLE_SLEEP_MODE=1 is EXPORTED."
-            )
+            logger.warning(f"[LLM Worker {self.rank}] Sleep Mode DISABLED.")
             return nullcontext()
 
     def sleep(self, level: int = 1) -> bool:
@@ -242,6 +238,9 @@ class OmniGPUWorkerBase(GPUWorker):
             self.wake_up(tags=task.tags)
             if torch.distributed.is_initialized():
                 torch.distributed.barrier()
+            # Give the GPU driver/kernel a small window to finalize physical
+            # VRAM re-mapping and update platform-level memory metrics
+            # before we query usage_now.
             import time
 
             time.sleep(0.2)

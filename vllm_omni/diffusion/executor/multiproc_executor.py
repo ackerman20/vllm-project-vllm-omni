@@ -226,7 +226,7 @@ class MultiprocDiffusionExecutor(DiffusionExecutor):
         if hasattr(self, "wake_events"):
             for ev in self.wake_events:
                 try:
-                    pass
+                    ev.set()
                 except Exception:
                     pass
         self._finalizer()

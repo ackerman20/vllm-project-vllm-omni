@@ -320,6 +320,8 @@ class OmniDiffusionConfig:
 
     model_class_name: str | None = None
 
+    stage_id: int = 2
+
     dtype: torch.dtype = torch.bfloat16
 
     model_config: dict[str, Any] = field(default_factory=dict)
@@ -466,6 +468,9 @@ class OmniDiffusionConfig:
 
     # Step mode settings
     step_execution: bool = False
+
+    # sleep mode
+    enable_sleep_mode: bool = False
 
     @property
     def is_moe(self) -> bool:

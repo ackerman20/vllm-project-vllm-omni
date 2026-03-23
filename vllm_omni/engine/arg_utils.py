@@ -91,6 +91,7 @@ class OmniEngineArgs(EngineArgs):
     worker_type: str | None = None
     task_type: str | None = None
     worker_cls: str = None
+    enable_sleep_mode: bool = False
 
     def __post_init__(self) -> None:
         if self.worker_cls is None or self.worker_cls == "vllm.v1.worker.gpu_worker.Worker":
