@@ -1,6 +1,4 @@
-import functools
-from functools import reduce, partial
-from packaging import version
+from functools import reduce
 
 from einops import rearrange, repeat
 from einops.layers.torch import Rearrange
@@ -9,14 +7,9 @@ import torch.nn.functional as F
 from torch import nn, einsum
 from torch.cuda.amp import autocast
 from typing import Callable, Literal
-        
-try:
-    from flash_attn import flash_attn_func, flash_attn_kvpacked_func
-except ImportError as e:
-    print(e)
-    print('flash_attn not installed, disabling Flash Attention')
-    flash_attn_kvpacked_func = None
-    flash_attn_func = None
+
+from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
+from vllm_omni.diffusion.attention.layer import Attention as DiffusionAttention
 
 try:
     import natten
@@ -312,87 +305,70 @@ class Attention(nn.Module):
         if natten_kernel_size is not None:
             return
 
-        self.use_pt_flash = torch.cuda.is_available() and version.parse(torch.__version__) >= version.parse('2.0.0')
-
-        self.use_fa_flash = torch.cuda.is_available() and flash_attn_func is not None
-
-        self.sdp_kwargs = dict(
-            enable_flash = True,
-            enable_math = True,
-            enable_mem_efficient = True
+        # vLLM-Omni diffusion attention (Flash / Sage / SDPA per DIFFUSION_ATTENTION_BACKEND)
+        n_kv = self.kv_heads if self.kv_heads != self.num_heads else None
+        self.diffusion_attn = DiffusionAttention(
+            num_heads=self.num_heads,
+            head_size=dim_heads,
+            softmax_scale=dim_heads**-0.5,
+            causal=causal,
+            num_kv_heads=n_kv,
         )
 
-    def flash_attn(
-            self,
-            q, 
-            k, 
-            v,
-            mask = None,
-            causal = None
-    ):
-        batch, heads, q_len, _, k_len, device = *q.shape, k.shape[-2], q.device
-        kv_heads = k.shape[1]
-        # Recommended for multi-query single-key-value attention by Tri Dao
-        # kv shape torch.Size([1, 512, 64]) -> torch.Size([1, 8, 512, 64])
+    @staticmethod
+    def _to_key_padding_mask(
+        final_attn_mask: torch.Tensor | None,
+        *,
+        batch: int,
+        key_len: int,
+    ) -> torch.Tensor | None:
+        """Convert AudioX 4D/broadcast masks to [B, K] bool (True = valid key), or None."""
+        if final_attn_mask is None:
+            return None
+        if final_attn_mask.ndim == 2:
+            m = final_attn_mask.to(torch.bool)
+            if m.shape == (batch, key_len):
+                return m
+            return None
+        if final_attn_mask.ndim == 4:
+            b, h, q, kdim = final_attn_mask.shape
+            if kdim != key_len or b != batch:
+                return None
+            ref = final_attn_mask[:, :, :1, :]
+            if not bool(torch.all(final_attn_mask == ref)):
+                return None
+            m = ref[:, 0, 0, :].to(torch.bool)
+            if m.shape != (batch, key_len):
+                return None
+            return m
+        return None
 
-        if heads != kv_heads:
-            # Repeat interleave kv_heads to match q_heads
-            heads_per_kv_head = heads // kv_heads
-            k, v = map(lambda t: t.repeat_interleave(heads_per_kv_head, dim = 1), (k, v))
+    def _legacy_einsum_attention(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        final_attn_mask: torch.Tensor | None,
+        causal: bool,
+        device: torch.device,
+    ) -> torch.Tensor:
+        h, kv_h = self.num_heads, self.kv_heads
+        if h != kv_h:
+            heads_per_kv_head = h // kv_h
+            k, v = map(lambda t: t.repeat_interleave(heads_per_kv_head, dim=1), (k, v))
 
-        if k.ndim == 3:
-            k = rearrange(k, 'b ... -> b 1 ...').expand_as(q)
-
-        if v.ndim == 3:
-            v = rearrange(v, 'b ... -> b 1 ...').expand_as(q)
-
-        causal = self.causal if causal is None else causal
-
-        if q_len == 1 and causal:
-            causal = False
-        
-        if mask is not None:
-            assert mask.ndim == 4
-            mask = mask.expand(batch, heads, q_len, k_len)
-
-        # handle kv cache - this should be bypassable in updated flash attention 2
-
-        if k_len > q_len and causal:
-            causal_mask = self.create_causal_mask(q_len, k_len, device = device)
-            if mask is None:
-                mask = ~causal_mask
-            else:
-                mask = mask & ~causal_mask
-            causal = False
-
-        # manually handle causal mask, if another mask was given
-
-        row_is_entirely_masked = None
-
-        if mask is not None and causal:
-            causal_mask = self.create_causal_mask(q_len, k_len, device = device)
-            mask = mask & ~causal_mask
-
-            # protect against an entire row being masked out
-
-            row_is_entirely_masked = ~mask.any(dim = -1)
-            mask[..., 0] = mask[..., 0] | row_is_entirely_masked
-
-            causal = False
-        
-        with torch.backends.cuda.sdp_kernel(**self.sdp_kwargs):
-            out = F.scaled_dot_product_attention(
-                q, k, v,
-                attn_mask = mask,
-                is_causal = causal
-            )
-
-        # for a row that is entirely masked out, should zero out the output of that row token
-
-        if row_is_entirely_masked is not None:
-            out = out.masked_fill(row_is_entirely_masked[..., None], 0.)
-
-        return out
+        scale = 1.0 / (q.shape[-1] ** 0.5)
+        kv_einsum_eq = "b j d" if k.ndim == 3 else "b h j d"
+        dots = einsum(f"b h i d, {kv_einsum_eq} -> b h i j", q, k) * scale
+        i, j, dtype = *dots.shape[-2:], dots.dtype
+        mask_value = -torch.finfo(dots.dtype).max
+        if final_attn_mask is not None:
+            dots = dots.masked_fill(~final_attn_mask, mask_value)
+        if causal:
+            causal_mask = create_causal_mask(i, j, device=device)
+            dots = dots.masked_fill(causal_mask, mask_value)
+        attn = F.softmax(dots, dim=-1, dtype=torch.float32).type(dtype)
+        return einsum(f"b h i j, {kv_einsum_eq} -> b h i d", attn, v)
 
     def forward(
         self,
@@ -485,50 +461,26 @@ class Attention(nn.Module):
 
             out = natten.functional.natten1dav(attn, v, kernel_size = self.natten_kernel_size, dilation=1).to(dtype_in)
 
-        # Prioritize Flash Attention 2
-        elif self.use_fa_flash:
-            assert final_attn_mask is None, 'masking not yet supported for Flash Attention 2'
-            # Flash Attention 2 requires FP16 inputs
-            fa_dtype_in = q.dtype
-            q, k, v = map(lambda t: rearrange(t, 'b h n d -> b n h d').to(torch.float16), (q, k, v))
-            
-            out = flash_attn_func(q, k, v, causal = causal)
-            
-            out = rearrange(out.to(fa_dtype_in), 'b n h d -> b h n d')
-
-        # Fall back to PyTorch implementation
-        elif self.use_pt_flash:
-            out = self.flash_attn(q, k, v, causal = causal, mask = final_attn_mask)
-
         else:
-            # Fall back to custom implementation
-
-            if h != kv_h:
-                # Repeat interleave kv_heads to match q_heads
-                heads_per_kv_head = h // kv_h
-                k, v = map(lambda t: t.repeat_interleave(heads_per_kv_head, dim = 1), (k, v))
-
-            scale = 1. / (q.shape[-1] ** 0.5)
-
-            kv_einsum_eq = 'b j d' if k.ndim == 3 else 'b h j d'
-
-            dots = einsum(f'b h i d, {kv_einsum_eq} -> b h i j', q, k) * scale
-            
-            i, j, dtype = *dots.shape[-2:], dots.dtype
-
-            mask_value = -torch.finfo(dots.dtype).max
-
-            if final_attn_mask is not None:
-                dots = dots.masked_fill(~final_attn_mask, mask_value)
-
-            if causal:
-                causal_mask = self.create_causal_mask(i, j, device = device)
-                dots = dots.masked_fill(causal_mask, mask_value)
-
-            attn = F.softmax(dots, dim=-1, dtype=torch.float32)
-            attn = attn.type(dtype)
-
-            out = einsum(f'b h i j, {kv_einsum_eq} -> b h i d', attn, v)
+            key_len = k.shape[-2]
+            attn_mask_2d = self._to_key_padding_mask(
+                final_attn_mask, batch=q.shape[0], key_len=key_len
+            )
+            if final_attn_mask is not None and attn_mask_2d is None:
+                out = self._legacy_einsum_attention(
+                    q, k, v, final_attn_mask, causal=causal, device=device
+                )
+            else:
+                q_bsn = q.transpose(1, 2)
+                k_bsn = k.transpose(1, 2)
+                v_bsn = v.transpose(1, 2)
+                attn_metadata = None
+                if attn_mask_2d is not None and not bool(torch.all(attn_mask_2d)):
+                    attn_metadata = AttentionMetadata(attn_mask=attn_mask_2d)
+                out = self.diffusion_attn(
+                    q_bsn, k_bsn, v_bsn, attn_metadata=attn_metadata
+                )
+                out = out.transpose(1, 2)
 
         # merge heads
         out = rearrange(out, ' b h n d -> b n (h d)')
