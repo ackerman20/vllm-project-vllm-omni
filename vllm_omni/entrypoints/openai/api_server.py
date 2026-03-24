@@ -1400,6 +1400,10 @@ def _update_if_not_none(object: any, key: str, val: any) -> None:
 
 def _normalize_image(image: Any) -> Any:
     """Normalize a single image output to a PIL-compatible format."""
+    if isinstance(image, Image.Image):
+        return image
+    if not isinstance(image, np.ndarray):
+        raise ValueError(f"Unsupported image type: {type(image)}")
     if not np.issubdtype(image.dtype, np.integer) and not np.issubdtype(image.dtype, np.floating):
         raise ValueError(f"Unsupported dtype: {image.dtype}")
     if isinstance(image, np.ndarray):
@@ -1432,10 +1436,10 @@ def _extract_images_from_result(result: Any) -> list[Any]:
             images = request_output["images"]
         elif hasattr(request_output, "images") and request_output.images:
             images = request_output.images
-    # Handle when generate more one image
-    if images and isinstance(images[0], np.ndarray) and len(images[0]) > 1:
+    # Handle when generate more than one image
+    if images and isinstance(images[0], np.ndarray) and images[0].ndim == 4:
         # Unwrap batch: (N, H, W, C) -> [img1, img2, ...]
-        images = images[0]
+        images = list(images[0])
     return [_normalize_image(img) for img in images]
 
 
