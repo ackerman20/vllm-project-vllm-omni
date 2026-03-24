@@ -5,10 +5,8 @@ import pytest
 import torch
 import torch.nn as nn
 
-from vllm_omni.diffusion.model_loader.diffusers_loader import (
-    DiffusersPipelineLoader,
-    _pytorch_checkpoint_weights_iterator,
-)
+from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
+from vllm_omni.diffusion.model_loader.gguf_adapters import get_gguf_adapter
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -76,11 +74,22 @@ def test_empty_source_prefix_keeps_full_model_strict_check():
         loader.load_weights(model)
 
 
-def test_pytorch_checkpoint_weights_iterator_unwraps_state_dict(tmp_path):
-    linear = nn.Linear(2, 3)
-    ckpt = tmp_path / "shard.ckpt"
-    torch.save({"state_dict": linear.state_dict(), "epoch": 1}, ckpt)
-    items = list(_pytorch_checkpoint_weights_iterator([str(ckpt)]))
-    by_name = dict(items)
-    assert set(by_name) == {"weight", "bias"}
-    assert by_name["weight"].shape == (3, 2)
+def test_qwen_model_class_selects_qwen_gguf_adapter():
+    od_config = type(
+        "Config",
+        (),
+        {
+            "model_class_name": "QwenImagePipeline",
+            "tf_model_config": {"model_type": "qwen_image"},
+        },
+    )()
+    source = DiffusersPipelineLoader.ComponentSource(
+        model_or_path="dummy",
+        subfolder="transformer",
+        revision=None,
+        prefix="transformer.",
+    )
+
+    adapter = get_gguf_adapter("dummy.gguf", object(), source, od_config)
+
+    assert adapter.__class__.__name__ == "QwenImageGGUFAdapter"
