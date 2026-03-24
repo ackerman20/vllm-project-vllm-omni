@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import os
-from contextlib import AbstractContextManager, nullcontext
 import time
+from contextlib import AbstractContextManager, nullcontext
 
 import torch
 from vllm.logger import init_logger
@@ -45,7 +45,7 @@ class OmniGPUWorkerBase(GPUWorker):
 
             gc.collect()
             return res
-            
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
