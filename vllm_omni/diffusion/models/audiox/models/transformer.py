@@ -8,6 +8,10 @@ from torch import nn, einsum
 from torch.cuda.amp import autocast
 from typing import Callable, Literal
 
+from vllm.model_executor.layers.activation import MulAndSilu
+from vllm.model_executor.layers.layernorm import LayerNorm as VLLMLayerNorm
+from vllm.model_executor.models.utils import WeightsMapper
+
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.layer import Attention as DiffusionAttention
 
@@ -162,52 +166,104 @@ def apply_rotary_pos_emb(t, freqs, scale = 1):
 
 # norms
 class LayerNorm(nn.Module):
+    """AudioX block norm backed by :class:`vllm.model_executor.layers.layernorm.LayerNorm`.
+
+    Checkpoints and weight iterators use legacy names ``gamma`` / ``beta``. Parameters live
+    on ``_ln.weight`` / ``_ln.bias``; see :data:`AUDIOX_LAYERNORM_WEIGHTS_MAPPER` and
+    :meth:`_load_from_state_dict` for remapping.
+    """
+
     def __init__(self, dim, bias=False, fix_scale=False):
         """
         bias-less layernorm has been shown to be more stable. most newer models have moved towards rmsnorm, also bias-less
         """
         super().__init__()
-
+        self._ln = VLLMLayerNorm(dim, eps=1e-6)
+        if not bias:
+            nn.init.zeros_(self._ln.bias)
+            self._ln.bias.requires_grad_(False)
         if fix_scale:
-            self.register_buffer("gamma", torch.ones(dim))
-        else:
-            self.gamma = nn.Parameter(torch.ones(dim))
+            self._ln.weight.requires_grad_(False)
 
-        if bias:
-            self.beta = nn.Parameter(torch.zeros(dim))
-        else:
-            self.register_buffer("beta", torch.zeros(dim))
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self._ln(x)
+
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
+        gk, bk = prefix + "gamma", prefix + "beta"
+        wk, bik = prefix + "_ln.weight", prefix + "_ln.bias"
+        if gk in state_dict:
+            state_dict[wk] = state_dict.pop(gk)
+        if bk in state_dict:
+            state_dict[bik] = state_dict.pop(bk)
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+
+    def state_dict(self, destination=None, prefix="", keep_vars=False):
+        sd = super().state_dict(destination, prefix, keep_vars)
+        if destination is not None:
+            return sd
+        wk, bk = prefix + "_ln.weight", prefix + "_ln.bias"
+        gk, bik = prefix + "gamma", prefix + "beta"
+        out = dict(sd)
+        if wk in out:
+            out[gk] = out.pop(wk)
+        if bk in out:
+            out[bik] = out.pop(bk)
+        return out
 
 
-    def forward(self, x):
-        return F.layer_norm(x, x.shape[-1:], weight=self.gamma, bias=self.beta)
+# Suffix remap for AutoWeightsLoader streams (legacy ``*.gamma`` / ``*.beta`` tensor names).
+AUDIOX_LAYERNORM_WEIGHTS_MAPPER = WeightsMapper(
+    orig_to_new_suffix={
+        ".gamma": "._ln.weight",
+        ".beta": "._ln.bias",
+    }
+)
 
 # feedforward
 
 class GLU(nn.Module):
+    """Gated linear unit; linear and (SiLU) conv paths use vLLM :class:`~vllm.model_executor.layers.activation.MulAndSilu`."""
+
     def __init__(
         self,
         dim_in,
         dim_out,
         activation: Callable,
-        use_conv = False,
-        conv_kernel_size = 3,
+        use_conv=False,
+        conv_kernel_size=3,
     ):
         super().__init__()
-        self.act = activation
-        self.proj = nn.Linear(dim_in, dim_out * 2) if not use_conv else nn.Conv1d(dim_in, dim_out * 2, conv_kernel_size, padding = (conv_kernel_size // 2))
         self.use_conv = use_conv
+        if use_conv:
+            self.proj = nn.Conv1d(
+                dim_in, dim_out * 2, conv_kernel_size, padding=(conv_kernel_size // 2)
+            )
+        else:
+            self.proj = nn.Linear(dim_in, dim_out * 2)
+
+        if isinstance(activation, nn.SiLU):
+            self.mul_and_silu = MulAndSilu()
+            self.act = None
+        else:
+            if not use_conv:
+                raise ValueError(
+                    "Linear GLU requires nn.SiLU() for vLLM MulAndSilu, or use use_conv=True with another activation."
+                )
+            self.mul_and_silu = None
+            self.act = activation
 
     def forward(self, x):
         if self.use_conv:
-            x = rearrange(x, 'b n d -> b d n')
+            x = rearrange(x, "b n d -> b d n")
             x = self.proj(x)
-            x = rearrange(x, 'b d n -> b n d')
-        else:
-            x = self.proj(x)
-
-        x, gate = x.chunk(2, dim = -1)
-        return x * self.act(gate)
+            x = rearrange(x, "b d n -> b n d")
+            if self.mul_and_silu is not None:
+                return self.mul_and_silu(x)
+            x2, gate = x.chunk(2, dim=-1)
+            return x2 * self.act(gate)
+        return self.mul_and_silu(self.proj(x))
 
 class FeedForward(nn.Module):
     def __init__(
@@ -294,8 +350,8 @@ class Attention(nn.Module):
         self.qk_norm = qk_norm
 
         if self.qk_norm == "ln":
-            self.q_norm = nn.LayerNorm(dim_heads, elementwise_affine=True, eps=1.0e-6)
-            self.k_norm = nn.LayerNorm(dim_heads, elementwise_affine=True, eps=1.0e-6)
+            self.q_norm = VLLMLayerNorm(dim_heads, eps=1e-6)
+            self.k_norm = VLLMLayerNorm(dim_heads, eps=1e-6)
 
         # Using 1d neighborhood attention
         self.natten_kernel_size = natten_kernel_size
@@ -661,9 +717,6 @@ class ContinuousTransformer(nn.Module):
         self.project_in = nn.Linear(dim_in, dim, bias=False) if dim_in is not None else nn.Identity()
         self.project_out = nn.Linear(dim, dim_out, bias=False) if dim_out is not None else nn.Identity()
 
-        # self.adapter_len = 10
-        # self.adapter_query = nn.Embedding(self.adapter_len * depth, dim)
-
         if rotary_pos_emb:
             self.rotary_pos_emb = RotaryEmbedding(max(dim_heads // 2, 32))
         else:
@@ -692,10 +745,7 @@ class ContinuousTransformer(nn.Module):
                     **kwargs
                 )
             )
-        
-        # for param in self.parameters():
-        #     param.requires_grad = False
-        
+
     def forward(
         self,
         x,
@@ -711,10 +761,6 @@ class ContinuousTransformer(nn.Module):
         info = {
             "hidden_states": [],
         }
-        # self.project_in = self.project_in.eval()
-        # self.project_out = self.project_out.eval()
-        # with torch.no_grad():
-        #     x = self.project_in(x)
 
         x = self.project_in(x)
         if prepend_embeds is not None:
@@ -741,29 +787,12 @@ class ContinuousTransformer(nn.Module):
             x = x + self.pos_emb(x)
 
         # Iterate over the transformer layers
-        # for layer in self.layers:
         for index, layer in enumerate(self.layers):
-            # self.layers[index].eval()
-            # with torch.no_grad():
-            #     x = checkpoint(layer, x, rotary_pos_emb = rotary_pos_emb, global_cond=global_cond, **kwargs)
             x = checkpoint(layer, x, rotary_pos_emb = rotary_pos_emb, global_cond=global_cond, **kwargs)
-            #x = layer(x, rotary_pos_emb = rotary_pos_emb, global_cond=global_cond, **kwargs)
 
             if return_info:
                 info["hidden_states"].append(x)
 
-        # adapter = self.adapter_query.weight.reshape(-1, self.adapter_len, self.dim).unsqueeze(1)
-        # adapter = adapter.expand(-1, batch_size, -1, -1)  # [adapter_layer, batch_size, adapter_len, dim]
-        
-        # for adapter_index, layer in enumerate(self.layers):
-        #     adapter_embedding = adapter[adapter_index]
-        #     x = checkpoint(layer, x, rotary_pos_emb=rotary_pos_emb, global_cond=global_cond, adapter=adapter_embedding, **kwargs)
-            
-        #     if return_info:
-        #         info["hidden_states"].append(x)
-
-        # with torch.no_grad():
-        #     x = self.project_out(x)
         x = self.project_out(x)
 
         if return_info:
@@ -810,9 +839,6 @@ class ContinuousMMDiTTransformer(nn.Module):
         self.project_in = nn.Linear(dim_in, dim, bias=False) if dim_in is not None else nn.Identity()
         self.project_out = nn.Linear(dim, dim_out, bias=False) if dim_out is not None else nn.Identity()
 
-        # self.adapter_len = 10
-        # self.adapter_query = nn.Embedding(self.adapter_len * depth, dim)
-
         self.use_sinusoidal_emb = use_sinusoidal_emb
         if use_sinusoidal_emb:
             self.pos_emb = ScaledSinusoidalEmbedding(dim)
@@ -820,31 +846,6 @@ class ContinuousMMDiTTransformer(nn.Module):
         self.use_abs_pos_emb = use_abs_pos_emb
         if use_abs_pos_emb:
             self.pos_emb = AbsolutePositionalEmbedding(dim, abs_pos_emb_max_length)
-
-        # from .mmdit import MMDiTBlock
-        # for i in range(depth):
-        #     # self.layers.append(
-        #     #     TransformerBlock(
-        #     #         dim,
-        #     #         dim_heads = dim_heads,
-        #     #         cross_attend = cross_attend,
-        #     #         dim_context = cond_token_dim,
-        #     #         global_cond_dim = global_cond_dim,
-        #     #         causal = causal,
-        #     #         zero_init_branch_outputs = zero_init_branch_outputs,
-        #     #         conformer=conformer,
-        #     #         layer_ix=i,
-        #     #         **kwargs
-        #     #     )
-        #     # )
-        #     self.layers.append(
-        #         MMDiTBlock(
-        #         dim_cond = 1536,
-        #         dim_text = 768,
-        #         dim_image = 1536,
-        #         qk_rmsnorm = True
-        #     )
-        #     )
 
         from .mm_transformer_layers import MMDitSingleBlock
         hidden_dim = dim
@@ -855,8 +856,6 @@ class ContinuousMMDiTTransformer(nn.Module):
         fused_depth = depth
         cross_attend = True
         self.cross_attend = cross_attend
-        # self._latent_seq_len = 237  # 237, 256, 384
-        # self._latent_seq_len = 276  # 237, 256, 384
         self._latent_seq_len = _latent_seq_len
 
         self.layers = nn.ModuleList([
@@ -864,25 +863,8 @@ class ContinuousMMDiTTransformer(nn.Module):
             for i in range(fused_depth)
         ])
         self.proj_mm_tokens = nn.Linear(768, hidden_dim) if dim != 768 else nn.Identity()
-        # self.proj_mm_seq_len = nn.Linear(128, self._latent_seq_len) if self._latent_seq_len != 384 else nn.Identity() # text condition
         self.proj_mm_seq_len = nn.Linear(384, self._latent_seq_len) if self._latent_seq_len != 384 else nn.Identity() # all condition
 
-        # from .mmdit import MMDiT
-        # self.mmdit = MMDiT(
-        #     depth = depth, 
-        #     dim_modalities = (768, 768, 768),
-        #     dim_cond = 768,
-        #     qk_rmsnorm = True
-        # )
-
-
-        # v1
-        # if rotary_pos_emb:
-        #     self.rotary_pos_emb = RotaryEmbedding(max(dim_heads // 2, 32))
-        # else:
-        #     self.rotary_pos_emb = None
-
-        # v2
         base_freq = 1.0
         from .mm_embeddings import compute_rope_rotations
         latent_rot = compute_rope_rotations(self._latent_seq_len,
@@ -892,8 +874,6 @@ class ContinuousMMDiTTransformer(nn.Module):
                                             device=self.device)
         self.register_buffer('latent_rot', latent_rot, persistent=False)
 
-        # for param in self.parameters():
-        #     param.requires_grad = False
     @property
     def device(self):
         return next(self.parameters()).device
@@ -915,10 +895,6 @@ class ContinuousMMDiTTransformer(nn.Module):
         info = {
             "hidden_states": [],
         }
-        # self.project_in = self.project_in.eval()
-        # self.project_out = self.project_out.eval()
-        # with torch.no_grad():
-        #     x = self.project_in(x)
         x = self.project_in(x)
 
         if prepend_embeds is not None:
@@ -934,40 +910,12 @@ class ContinuousMMDiTTransformer(nn.Module):
 
                 mask = torch.cat((prepend_mask, mask), dim = -1)
 
-        # Attention layers
-
-        # if self.rotary_pos_emb is not None:
-        #     rotary_pos_emb = self.rotary_pos_emb.forward_from_seq_len(x.shape[1])
-        # else:
-        #     rotary_pos_emb = None
-
         if self.use_sinusoidal_emb or self.use_abs_pos_emb: # False
             x = x + self.pos_emb(x)
 
         time_cond = prepend_embeds.squeeze(1)
-        # video_tokens, text_tokens, audio_tokens = context[0], context[1], context[2]
-        # mm_tokens = torch.cat((video_tokens, text_tokens, audio_tokens), dim=1)
         mm_tokens = context
 
-        # x, text_tokens, mm_tokens = self.mmdit(
-        #     modality_tokens = (x, text_tokens, mm_tokens),
-        #     modality_masks = (None, None, None),
-        #     time_cond = time_cond,
-        # )
-
-        # # v1
-        # for index, layer in enumerate(self.layers):
-        #     mm_tokens, x = checkpoint(layer, time_cond = time_cond, text_tokens = mm_tokens, text_mask=None, image_tokens=x)
-        #     if return_info:
-        #         info["hidden_states"].append(x)
-        # # for index, layer in enumerate(self.layers):
-        # #     x = checkpoint(layer, x, rotary_pos_emb = rotary_pos_emb, global_cond=global_cond, **kwargs)
-        # #     if return_info:
-        # #         info["hidden_states"].append(x)
-
-        # v2
-
-                
         mm_tokens = self.proj_mm_tokens(mm_tokens)
         mm_tokens = mm_tokens.transpose(1, 2)  # (B, D, VN)
         mm_tokens = self.proj_mm_seq_len(mm_tokens)
@@ -976,7 +924,6 @@ class ContinuousMMDiTTransformer(nn.Module):
 
         time_cond = time_cond.unsqueeze(1)
         for block in self.layers:
-            # x:torch.Size([16, 215, 1024]), mm_tokens:[16, 215, 1024], self.latent_rot:[1, 215, 32, 2, 2], time_cond:[16, 256, 1024]
             if self.cross_attend:
                 x = block(x, mm_tokens, self.latent_rot, context=time_cond)
             else:
