@@ -12,7 +12,7 @@ import time
 import unittest
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import torch
 
@@ -78,6 +78,20 @@ class MixinHost(OmniConnectorModelRunnerMixin):
     """Minimal class that mixes in the mixin for testing."""
 
     pass
+
+
+class _FakeTPGroup:
+    def __init__(self, *, world_size: int, rank_in_group: int, follower_result: Any = None):
+        self.world_size = world_size
+        self.rank_in_group = rank_in_group
+        self.follower_result = follower_result
+        self.broadcast_inputs: list[Any] = []
+
+    def broadcast_object(self, obj: Any | None = None, src: int = 0):
+        self.broadcast_inputs.append(obj)
+        if self.rank_in_group == src:
+            return obj
+        return self.follower_result
 
 
 # ------------------------------------------------------------------ #
@@ -770,6 +784,65 @@ class TestLocalPayloadCacheLifecycle(unittest.TestCase):
 
         host.recv_full_payload_inputs(scheduler_output=None)
         self.assertEqual(host.get_local_stage_payload("r1"), {"tok": [10]})
+        host.shutdown_omni_connectors()
+
+    def test_rank0_only_polls_connector_for_tp_full_payload(self):
+        host = self._make_host()
+        host._omni_connector = MagicMock()
+        host._stage_id = 2
+        host._local_rank = 0
+        host._request_ids_mapping["r1"] = "ext-r1"
+        host._get_req_chunk["r1"] = 0
+        payload = {"tok": [10], "finished": torch.tensor(True)}
+        connector_result = (payload, 123)
+        host._omni_connector.get.return_value = connector_result
+        tp_group = _FakeTPGroup(world_size=2, rank_in_group=0)
+
+        with patch("vllm_omni.worker.omni_connector_model_runner_mixin.get_tp_group", return_value=tp_group):
+            made_progress = host._poll_single_request("r1")
+
+        self.assertTrue(made_progress)
+        host._omni_connector.get.assert_called_once_with("1", "2", "ext-r1_1_0")
+        self.assertEqual(tp_group.broadcast_inputs, [])
+        self.assertEqual(host._full_payload_recv_results["r1"], payload)
+        host.shutdown_omni_connectors()
+
+    def test_tp_follower_skips_connector_poll_for_full_payload(self):
+        host = self._make_host()
+        host._omni_connector = MagicMock()
+        host._stage_id = 2
+        host._local_rank = 1
+        host._request_ids_mapping["r1"] = "ext-r1"
+        host._get_req_chunk["r1"] = 0
+        tp_group = _FakeTPGroup(world_size=2, rank_in_group=1)
+
+        with patch("vllm_omni.worker.omni_connector_model_runner_mixin.get_tp_group", return_value=tp_group):
+            made_progress = host._poll_single_request("r1")
+
+        self.assertFalse(made_progress)
+        host._omni_connector.get.assert_not_called()
+        self.assertEqual(tp_group.broadcast_inputs, [])
+        self.assertNotIn("r1", host._full_payload_recv_results)
+        host.shutdown_omni_connectors()
+
+    def test_recv_full_payload_inputs_broadcasts_tp_leader_results_to_followers(self):
+        host = self._make_host()
+        host._omni_connector = MagicMock()
+        host._stage_id = 2
+        host._local_rank = 1
+        host._pending_load_reqs["r1"] = object()
+        payload = {"tok": [10], "finished": torch.tensor(True)}
+        tp_group = _FakeTPGroup(world_size=2, rank_in_group=1, follower_result={"r1": payload})
+
+        with patch("vllm_omni.worker.omni_connector_model_runner_mixin.get_tp_group", return_value=tp_group):
+            results = host.recv_full_payload_inputs(scheduler_output=None)
+
+        self.assertEqual(results, {"r1": payload})
+        self.assertEqual(host.get_local_stage_payload("r1"), payload)
+        self.assertEqual(host.get_local_request_metadata("r1"), {})
+        self.assertEqual(host._stage_recv_req_ids, {"r1"})
+        self.assertNotIn("r1", host._pending_load_reqs)
+        self.assertEqual(tp_group.broadcast_inputs, [None])
         host.shutdown_omni_connectors()
 
 

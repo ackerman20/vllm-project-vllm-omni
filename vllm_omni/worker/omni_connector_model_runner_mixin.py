@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import torch
+from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
 
 from vllm_omni.distributed.omni_connectors.factory import OmniConnectorFactory
@@ -429,6 +430,29 @@ class OmniConnectorModelRunnerMixin:
                 return True
         return False
 
+    @staticmethod
+    def _get_local_tp_group() -> Any | None:
+        """Return the local TP group when tensor parallelism is initialized."""
+        try:
+            return get_tp_group()
+        except Exception:
+            return None
+
+    def _recv_full_payload_result(
+        self,
+        connector: OmniConnectorBase,
+        from_stage: str,
+        to_stage: str,
+        connector_get_key: str,
+    ) -> Any:
+        """Receive one full-payload transfer on the local leader rank only."""
+        tp_group = self._get_local_tp_group()
+        if tp_group is None or getattr(tp_group, "world_size", 1) <= 1:
+            return connector.get(from_stage, to_stage, connector_get_key)
+        if not self.is_data_transfer_rank():
+            return None
+        return connector.get(from_stage, to_stage, connector_get_key)
+
     # ------------------------------------------------------------------ #
     #  full_payload_mode (recv_full_payload_inputs / send_full_payload_outputs)
     # ------------------------------------------------------------------ #
@@ -440,12 +464,31 @@ class OmniConnectorModelRunnerMixin:
         that has arrived, or ``None`` if nothing is ready.  Stores full
         payloads in the local cache and extracts scheduling metadata.
         """
-        with self._lock:
-            if not self._full_payload_recv_results:
+        tp_group = self._get_local_tp_group()
+        if tp_group is not None and getattr(tp_group, "world_size", 1) > 1:
+            if self.is_data_transfer_rank():
+                with self._lock:
+                    if not self._full_payload_recv_results:
+                        results = None
+                    else:
+                        results = dict(self._full_payload_recv_results)
+                        self._full_payload_recv_results.clear()
+            else:
+                results = None
+            results = tp_group.broadcast_object(results, src=0)
+            if not results:
                 return None
-            results = dict(self._full_payload_recv_results)
-            self._full_payload_recv_results.clear()
-            self._stage_recv_req_ids.update(results.keys())
+            with self._lock:
+                self._stage_recv_req_ids.update(results.keys())
+                for req_id in results:
+                    self._pending_load_reqs.pop(req_id, None)
+        else:
+            with self._lock:
+                if not self._full_payload_recv_results:
+                    return None
+                results = dict(self._full_payload_recv_results)
+                self._full_payload_recv_results.clear()
+                self._stage_recv_req_ids.update(results.keys())
         # Store in local cache (RFC §2.4 – Model Runner ownership)
         for req_id, payload in results.items():
             self.put_local_stage_payload(req_id, payload)
@@ -1330,11 +1373,19 @@ class OmniConnectorModelRunnerMixin:
         external_req_id = self._request_ids_mapping.get(req_id, req_id)
         connector_get_key = f"{external_req_id}_{target_stage_id}_{chunk_id}"
 
-        result = connector.get(
-            str(target_stage_id),
-            str(self._stage_id),
-            connector_get_key,
-        )
+        if self._async_chunk:
+            result = connector.get(
+                str(target_stage_id),
+                str(self._stage_id),
+                connector_get_key,
+            )
+        else:
+            result = self._recv_full_payload_result(
+                connector,
+                str(target_stage_id),
+                str(self._stage_id),
+                connector_get_key,
+            )
 
         if result is None:
             return False
