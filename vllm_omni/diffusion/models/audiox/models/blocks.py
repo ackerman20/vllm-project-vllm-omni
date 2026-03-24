@@ -1,14 +1,11 @@
-from functools import reduce
 import math
-import numpy as np
 import torch
 from torch import nn
 from torch.nn import functional as F
 
-from torch.backends.cuda import sdp_kernel
-from packaging import version
-
 from dac.nn.layers import Snake1d
+
+from vllm_omni.diffusion.attention.layer import Attention as DiffusionAttention
 
 class ResidualBlock(nn.Module):
     def __init__(self, main, skip=None):
@@ -37,23 +34,16 @@ class SelfAttention1d(nn.Module):
         assert c_in % n_head == 0
         self.norm = nn.GroupNorm(1, c_in)
         self.n_head = n_head
+        head_dim = c_in // n_head
         self.qkv_proj = nn.Conv1d(c_in, c_in * 3, 1)
         self.out_proj = nn.Conv1d(c_in, c_in, 1)
         self.dropout = nn.Dropout(dropout_rate, inplace=True)
-
-        self.use_flash = torch.cuda.is_available() and version.parse(torch.__version__) >= version.parse('2.0.0')
-
-        if not self.use_flash:
-            return
-
-        device_properties = torch.cuda.get_device_properties(torch.device('cuda'))
-
-        if device_properties.major == 8 and device_properties.minor == 0:
-            # Use flash attention for A100 GPUs
-            self.sdp_kernel_config = (True, False, False)
-        else:
-            # Don't use flash attention for other GPUs
-            self.sdp_kernel_config = (False, True, True)
+        self._diffusion_attn = DiffusionAttention(
+            num_heads=n_head,
+            head_size=head_dim,
+            softmax_scale=head_dim**-0.5,
+            causal=False,
+        )
 
     def forward(self, input):
         n, c, s = input.shape
@@ -61,15 +51,12 @@ class SelfAttention1d(nn.Module):
         qkv = qkv.view(
             [n, self.n_head * 3, c // self.n_head, s]).transpose(2, 3)
         q, k, v = qkv.chunk(3, dim=1)
-        scale = k.shape[3]**-0.25
-
-        if self.use_flash:
-            with sdp_kernel(*self.sdp_kernel_config):
-                y = F.scaled_dot_product_attention(q, k, v, is_causal=False).contiguous().view([n, c, s])
-        else:
-            att = ((q * scale) @ (k.transpose(2, 3) * scale)).softmax(3)
-            y = (att @ v).transpose(2, 3).contiguous().view([n, c, s])
-
+        # DiffusionAttention expects (B, seq, heads, head_dim)
+        q = q.transpose(1, 2).contiguous()
+        k = k.transpose(1, 2).contiguous()
+        v = v.transpose(1, 2).contiguous()
+        y = self._diffusion_attn(q, k, v, attn_metadata=None)
+        y = y.permute(0, 2, 3, 1).contiguous().reshape(n, c, s)
 
         return input + self.dropout(self.out_proj(y))
 
@@ -194,117 +181,8 @@ def Upsample1d_2(
             output_padding=factor % 2,
         )
 
-def zero_init(layer):
-    nn.init.zeros_(layer.weight)
-    if layer.bias is not None:
-        nn.init.zeros_(layer.bias)
-    return layer
-
-def rms_norm(x, scale, eps):
-    dtype = reduce(torch.promote_types, (x.dtype, scale.dtype, torch.float32))
-    mean_sq = torch.mean(x.to(dtype)**2, dim=-1, keepdim=True)
-    scale = scale.to(dtype) * torch.rsqrt(mean_sq + eps)
-    return x * scale.to(x.dtype)
-
-#rms_norm = torch.compile(rms_norm)
-
-class AdaRMSNorm(nn.Module):
-    def __init__(self, features, cond_features, eps=1e-6):
-        super().__init__()
-        self.eps = eps
-        self.linear = zero_init(nn.Linear(cond_features, features, bias=False))
-  
-    def extra_repr(self):
-        return f"eps={self.eps},"
-
-    def forward(self, x, cond):
-        return rms_norm(x, self.linear(cond)[:, None, :] + 1, self.eps)
-    
-def normalize(x, eps=1e-4):
-    dim = list(range(1, x.ndim))
-    n = torch.linalg.vector_norm(x, dim=dim, keepdim=True)
-    alpha = np.sqrt(n.numel() / x.numel())
-    return x / torch.add(eps, n, alpha=alpha)
-
-class ForcedWNConv1d(nn.Module):
-    def __init__(self, in_channels, out_channels, kernel_size=1):
-        super().__init__()
-        self.weight = nn.Parameter(torch.randn([out_channels, in_channels, kernel_size]))
-
-    def forward(self, x):
-        if self.training:
-            with torch.no_grad():
-                self.weight.copy_(normalize(self.weight))
-        
-        fan_in = self.weight[0].numel()
-
-        w = normalize(self.weight) / math.sqrt(fan_in)
-
-        return F.conv1d(x, w, padding='same')
-        
-# Kernels
-
-use_compile = True
-
-def compile(function, *args, **kwargs):
-    if not use_compile:
-        return function
-    try:
-        return torch.compile(function, *args, **kwargs)
-    except RuntimeError:
-        return function
-
-
-@compile
-def linear_geglu(x, weight, bias=None):
-    x = x @ weight.mT
-    if bias is not None:
-        x = x + bias
-    x, gate = x.chunk(2, dim=-1)
-    return x * F.gelu(gate)
-
-
-@compile
-def rms_norm(x, scale, eps):
-    dtype = reduce(torch.promote_types, (x.dtype, scale.dtype, torch.float32))
-    mean_sq = torch.mean(x.to(dtype)**2, dim=-1, keepdim=True)
-    scale = scale.to(dtype) * torch.rsqrt(mean_sq + eps)
-    return x * scale.to(x.dtype)
-
-# Layers
-
-class LinearGEGLU(nn.Linear):
-    def __init__(self, in_features, out_features, bias=True):
-        super().__init__(in_features, out_features * 2, bias=bias)
-        self.out_features = out_features
-
-    def forward(self, x):
-        return linear_geglu(x, self.weight, self.bias)
-
-
-class RMSNorm(nn.Module):
-    def __init__(self, shape, fix_scale = False, eps=1e-6):
-        super().__init__()
-        self.eps = eps
-
-        if fix_scale:
-            self.register_buffer("scale", torch.ones(shape))
-        else:
-            self.scale = nn.Parameter(torch.ones(shape))
-
-    def extra_repr(self):
-        return f"shape={tuple(self.scale.shape)}, eps={self.eps}"
-
-    def forward(self, x):
-        return rms_norm(x, self.scale, self.eps)    
-
 def snake_beta(x, alpha, beta):
     return x + (1.0 / (beta + 0.000000001)) * pow(torch.sin(x * alpha), 2)
-
-# try:
-#     snake_beta = torch.compile(snake_beta)
-# except RuntimeError:
-#     pass
 
 # Adapted from https://github.com/NVIDIA/BigVGAN/blob/main/activations.py under MIT license
 # License available in LICENSES/LICENSE_NVIDIA.txt
