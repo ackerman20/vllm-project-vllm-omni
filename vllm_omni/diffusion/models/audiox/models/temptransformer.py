@@ -1,6 +1,8 @@
-from torch import nn, einsum
+from torch import nn
 
 from einops import rearrange
+
+from vllm_omni.diffusion.attention.layer import Attention as DiffusionAttention
 
 
 class SA_PreNorm(nn.Module):
@@ -14,7 +16,7 @@ class SA_PreNorm(nn.Module):
 
 
 class SA_FeedForward(nn.Module):
-    def __init__(self, dim, hidden_dim, dropout=0.):
+    def __init__(self, dim, hidden_dim, dropout=0.0):
         super().__init__()
         self.net = nn.Sequential(
             nn.Linear(dim, hidden_dim),
@@ -29,46 +31,56 @@ class SA_FeedForward(nn.Module):
 
 
 class SA_Attention(nn.Module):
-    def __init__(self, dim, heads=8, dim_head=64, dropout=0.):
+    """Self-attention for sync/temporal conditioning; uses vLLM-Omni ``DiffusionAttention`` (global backend)."""
+
+    def __init__(self, dim, heads=8, dim_head=64, dropout=0.0):
         super().__init__()
         inner_dim = dim_head * heads
         project_out = not (heads == 1 and dim_head == dim)
 
         self.heads = heads
-        self.scale = dim_head ** -0.5
-
         self.to_qkv = nn.Linear(dim, inner_dim * 3, bias=False)
-
-        self.to_out = nn.Sequential(
-            nn.Linear(inner_dim, dim),
-            nn.Dropout(dropout),
-        ) if project_out else nn.Identity()
+        self.diffusion_attn = DiffusionAttention(
+            num_heads=heads,
+            head_size=dim_head,
+            softmax_scale=dim_head**-0.5,
+            causal=False,
+        )
+        self.to_out = (
+            nn.Sequential(
+                nn.Linear(inner_dim, dim),
+                nn.Dropout(dropout),
+            )
+            if project_out
+            else nn.Identity()
+        )
 
     def forward(self, x):
-        b, n, _, h = *x.shape, self.heads
         qkv = self.to_qkv(x).chunk(3, dim=-1)
-        q, k, v = map(lambda t: rearrange(t, 'b n (h d) -> b h n d', h=h), qkv)
-
-        dots = einsum('b h i d, b h j d -> b h i j', q, k) * self.scale
-
-        attn = dots.softmax(dim=-1)
-
-        out = einsum('b h i j, b h j d -> b h i d', attn, v)
-        out = rearrange(out, 'b h n d -> b n (h d)')
-        out = self.to_out(out)
-        return out
+        q, k, v = map(lambda t: rearrange(t, "b n (h d) -> b n h d", h=self.heads), qkv)
+        q_bsn = q.transpose(1, 2).contiguous()
+        k_bsn = k.transpose(1, 2).contiguous()
+        v_bsn = v.transpose(1, 2).contiguous()
+        out = self.diffusion_attn(q_bsn, k_bsn, v_bsn, attn_metadata=None)
+        out = out.transpose(1, 2).contiguous()
+        out = rearrange(out, "b n h d -> b n (h d)")
+        return self.to_out(out)
 
 
 class SA_Transformer(nn.Module):
-    def __init__(self, dim, depth, heads, dim_head, mlp_dim, dropout=0.):
+    def __init__(self, dim, depth, heads, dim_head, mlp_dim, dropout=0.0):
         super().__init__()
         self.layers = nn.ModuleList([])
         self.norm = nn.LayerNorm(dim)
         for _ in range(depth):
-            self.layers.append(nn.ModuleList([
-                SA_PreNorm(dim, SA_Attention(dim, heads=heads, dim_head=dim_head, dropout=dropout)),
-                SA_PreNorm(dim, SA_FeedForward(dim, mlp_dim, dropout=dropout)),
-            ]))
+            self.layers.append(
+                nn.ModuleList(
+                    [
+                        SA_PreNorm(dim, SA_Attention(dim, heads=heads, dim_head=dim_head, dropout=dropout)),
+                        SA_PreNorm(dim, SA_FeedForward(dim, mlp_dim, dropout=dropout)),
+                    ]
+                )
+            )
 
     def forward(self, x):
         for attn, ff in self.layers:

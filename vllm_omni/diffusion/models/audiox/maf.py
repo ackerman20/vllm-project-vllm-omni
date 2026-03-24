@@ -6,7 +6,88 @@ from __future__ import annotations
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
+from einops import rearrange
+
+from vllm_omni.diffusion.attention.layer import Attention as DiffusionAttention
+
+
+class _MAFCrossAttentionBlock(nn.Module):
+    """Experts (query) attend to fused multimodal tokens (key/value), via vLLM-Omni DiffusionAttention."""
+
+    def __init__(self, dim: int, num_heads: int):
+        super().__init__()
+        assert dim % num_heads == 0, "dim must be divisible by num_heads"
+        head_dim = dim // num_heads
+        self._num_heads = num_heads
+        self.to_q = nn.Linear(dim, dim, bias=False)
+        self.to_kv = nn.Linear(dim, dim * 2, bias=False)
+        self.to_out = nn.Linear(dim, dim, bias=False)
+        self.norm = nn.LayerNorm(dim)
+        self.attn = DiffusionAttention(
+            num_heads=num_heads,
+            head_size=head_dim,
+            softmax_scale=head_dim**-0.5,
+            causal=False,
+        )
+        nn.init.zeros_(self.to_out.weight)
+
+    def forward(self, experts: torch.Tensor, full_context: torch.Tensor) -> torch.Tensor:
+        # experts: [B, E, D], full_context: [B, L, D]
+        nh = self._num_heads
+        q = rearrange(self.to_q(experts), "b e (nh d) -> b e nh d", nh=nh)
+        k, v = self.to_kv(full_context).chunk(2, dim=-1)
+        k = rearrange(k, "b l (nh d) -> b l nh d", nh=nh)
+        v = rearrange(v, "b l (nh d) -> b l nh d", nh=nh)
+        q_bsn = q.transpose(1, 2).contiguous()
+        k_bsn = k.transpose(1, 2).contiguous()
+        v_bsn = v.transpose(1, 2).contiguous()
+        out = self.attn(q_bsn, k_bsn, v_bsn, attn_metadata=None)
+        out = out.transpose(1, 2).contiguous()
+        out = rearrange(out, "b e h d -> b e (h d)")
+        out = self.to_out(out)
+        return self.norm(experts + out)
+
+
+class _MAFFusionBlock(nn.Module):
+    """Pre-norm self-attention + FFN (replaces one ``TransformerEncoderLayer``)."""
+
+    def __init__(self, dim: int, num_heads: int, mlp_ratio: float):
+        super().__init__()
+        assert dim % num_heads == 0, "dim must be divisible by num_heads"
+        head_dim = dim // num_heads
+        self._num_heads = num_heads
+        hidden = int(dim * mlp_ratio)
+        self.norm1 = nn.LayerNorm(dim)
+        self.to_qkv = nn.Linear(dim, dim * 3, bias=False)
+        self.self_attn = DiffusionAttention(
+            num_heads=num_heads,
+            head_size=head_dim,
+            softmax_scale=head_dim**-0.5,
+            causal=False,
+        )
+        self.norm2 = nn.LayerNorm(dim)
+        self.ff = nn.Sequential(
+            nn.Linear(dim, hidden),
+            nn.GELU(),
+            nn.Linear(hidden, dim),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.norm1(x)
+        q, k, v = self.to_qkv(h).chunk(3, dim=-1)
+        nh = self._num_heads
+        q = rearrange(q, "b s (nh d) -> b s nh d", nh=nh)
+        k = rearrange(k, "b s (nh d) -> b s nh d", nh=nh)
+        v = rearrange(v, "b s (nh d) -> b s nh d", nh=nh)
+        q_bsn = q.transpose(1, 2).contiguous()
+        k_bsn = k.transpose(1, 2).contiguous()
+        v_bsn = v.transpose(1, 2).contiguous()
+        out = self.self_attn(q_bsn, k_bsn, v_bsn, attn_metadata=None)
+        out = out.transpose(1, 2).contiguous()
+        out = rearrange(out, "b s h d -> b s (h d)")
+        x = x + out
+        x = x + self.ff(self.norm2(x))
+        return x
 
 
 class MAF_Block(nn.Module):
@@ -32,17 +113,10 @@ class MAF_Block(nn.Module):
 
         self.unified_experts = nn.Parameter(torch.randn(total_experts, dim))
 
-        self.cross_attn = nn.MultiheadAttention(dim, num_heads, batch_first=True)
-        self.norm1 = nn.LayerNorm(dim)
-        encoder_layer = nn.TransformerEncoderLayer(
-            d_model=dim,
-            nhead=num_heads,
-            dim_feedforward=int(dim * mlp_ratio),
-            activation=F.gelu,
-            batch_first=True,
-            norm_first=True,
+        self.cross_block = _MAFCrossAttentionBlock(dim, num_heads)
+        self.fusion_blocks = nn.ModuleList(
+            [_MAFFusionBlock(dim, num_heads, mlp_ratio) for _ in range(num_fusion_layers)]
         )
-        self.fusion_transformer = nn.TransformerEncoder(encoder_layer, num_layers=num_fusion_layers)
 
         self.norm_v2 = nn.LayerNorm(dim)
         self.norm_t2 = nn.LayerNorm(dim)
@@ -50,14 +124,6 @@ class MAF_Block(nn.Module):
         self.bypass_gate_v = nn.Parameter(torch.tensor(-10.0))
         self.bypass_gate_t = nn.Parameter(torch.tensor(-10.0))
         self.bypass_gate_a = nn.Parameter(torch.tensor(-10.0))
-
-        self.apply(self._init_weights)
-
-    def _init_weights(self, m: nn.Module):
-        if isinstance(m, nn.MultiheadAttention) and hasattr(m, "out_proj"):
-            torch.nn.init.zeros_(m.out_proj.weight)
-            if m.out_proj.bias is not None:
-                torch.nn.init.zeros_(m.out_proj.bias)
 
     def forward(
         self,
@@ -82,12 +148,12 @@ class MAF_Block(nn.Module):
         full_context = torch.cat([gated_v, gated_t, gated_a], dim=1)
 
         experts = self.unified_experts.unsqueeze(0).expand(batch_size, -1, -1)
-        info, _ = self.cross_attn(experts, full_context, full_context)
-        updated_experts = self.norm1(experts + info)
+        updated_experts = self.cross_block(experts, full_context)
 
-        fused_experts = self.fusion_transformer(updated_experts)
+        for blk in self.fusion_blocks:
+            updated_experts = blk(updated_experts)
 
-        fused_v_experts, fused_t_experts, fused_a_experts = fused_experts.chunk(3, dim=1)
+        fused_v_experts, fused_t_experts, fused_a_experts = updated_experts.chunk(3, dim=1)
 
         refinement_v = fused_v_experts.mean(dim=1)
         refinement_t = fused_t_experts.mean(dim=1)

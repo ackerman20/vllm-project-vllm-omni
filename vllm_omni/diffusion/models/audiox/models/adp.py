@@ -5,17 +5,17 @@ import math
 from inspect import isfunction
 from math import ceil, floor, pi, log2
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TypeVar, Union
-from packaging import version
-
 import torch
 import torch.nn as nn
 from einops import rearrange, reduce, repeat
 from einops.layers.torch import Rearrange
 from einops_exts import rearrange_many
-from torch import Tensor, einsum
-from torch.backends.cuda import sdp_kernel
+from torch import Tensor
 from torch.nn import functional as F
 from dac.nn.layers import Snake1d
+
+from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
+from vllm_omni.diffusion.attention.layer import Attention as DiffusionAttention
 
 """
 Utils
@@ -369,23 +369,10 @@ class Unpatcher(nn.Module):
 Attention Components
 """
 
-def add_mask(sim: Tensor, mask: Tensor) -> Tensor:
-    b, ndim = sim.shape[0], mask.ndim
-    if ndim == 3:
-        mask = rearrange(mask, "b n m -> b 1 n m")
-    if ndim == 2:
-        mask = repeat(mask, "n m -> b 1 n m", b=b)
-    max_neg_value = -torch.finfo(sim.dtype).max
-    sim = sim.masked_fill(~mask, max_neg_value)
-    return sim
-
-def causal_mask(q: Tensor, k: Tensor) -> Tensor:
-    b, i, j, device = q.shape[0], q.shape[-2], k.shape[-2], q.device
-    mask = ~torch.ones((i, j), dtype=torch.bool, device=device).triu(j - i + 1)
-    mask = repeat(mask, "n m -> b n m", b=b)
-    return mask
 
 class AttentionBase(nn.Module):
+    """Multi-head attention via vLLM-Omni ``DiffusionAttention`` (``DIFFUSION_ATTENTION_BACKEND``)."""
+
     def __init__(
         self,
         features: int,
@@ -395,55 +382,52 @@ class AttentionBase(nn.Module):
         out_features: Optional[int] = None,
     ):
         super().__init__()
-        self.scale = head_features**-0.5
         self.num_heads = num_heads
+        self.head_features = head_features
+        scale = head_features**-0.5
         mid_features = head_features * num_heads
         out_features = default(out_features, features)
 
-        self.to_out = nn.Linear(
-            in_features=mid_features, out_features=out_features
+        self.to_out = nn.Linear(mid_features, out_features)
+
+        self._attn_bidirectional = DiffusionAttention(
+            num_heads=num_heads,
+            head_size=head_features,
+            softmax_scale=scale,
+            causal=False,
+        )
+        self._attn_causal = DiffusionAttention(
+            num_heads=num_heads,
+            head_size=head_features,
+            softmax_scale=scale,
+            causal=True,
         )
 
-        self.use_flash = torch.cuda.is_available() and version.parse(torch.__version__) >= version.parse('2.0.0')
-
-        if not self.use_flash:
-            return
-
-        device_properties = torch.cuda.get_device_properties(torch.device('cuda'))
-
-        if device_properties.major == 8 and device_properties.minor == 0:
-            # Use flash attention for A100 GPUs
-            self.sdp_kernel_config = (True, False, False)
-        else:
-            # Don't use flash attention for other GPUs
-            self.sdp_kernel_config = (False, True, True)
-
     def forward(
-        self, q: Tensor, k: Tensor, v: Tensor, mask: Optional[Tensor] = None, is_causal: bool = False
+        self,
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        mask: Optional[Tensor] = None,
+        is_causal: bool = False,
+        attn_metadata: Optional[AttentionMetadata] = None,
     ) -> Tensor:
-        # Split heads
-        q, k, v = rearrange_many((q, k, v), "b n (h d) -> b h n d", h=self.num_heads)
+        if mask is not None:
+            raise NotImplementedError(
+                "ADP AttentionBase no longer accepts a dense QK ``mask`` tensor; "
+                "use ``AttentionMetadata.attn_mask`` (key padding, shape [B, key_len]) from ``Attention``."
+            )
 
-        if not self.use_flash:
-            if is_causal and not mask:
-                # Mask out future tokens for causal attention
-                mask = causal_mask(q, k)
+        h = self.num_heads
+        q_bsn = rearrange(q, "b n (h d) -> b n h d", h=h)
+        k_bsn = rearrange(k, "b m (h d) -> b m h d", h=h)
+        v_bsn = rearrange(v, "b m (h d) -> b m h d", h=h)
 
-            # Compute similarity matrix and add eventual mask
-            sim = einsum("... n d, ... m d -> ... n m", q, k) * self.scale
-            sim = add_mask(sim, mask) if exists(mask) else sim
-
-            # Get attention matrix with softmax
-            attn = sim.softmax(dim=-1, dtype=torch.float32)
-
-            # Compute values
-            out = einsum("... n m, ... m d -> ... n d", attn, v)
-        else:
-            with sdp_kernel(*self.sdp_kernel_config):
-                out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=is_causal)
-
-        out = rearrange(out, "b h n d -> b n (h d)")
+        attn = self._attn_causal if is_causal else self._attn_bidirectional
+        out = attn(q_bsn, k_bsn, v_bsn, attn_metadata=attn_metadata)
+        out = rearrange(out, "b n h d -> b n (h d)")
         return self.to_out(out)
+
 
 class Attention(nn.Module):
     def __init__(
@@ -493,13 +477,20 @@ class Attention(nn.Module):
 
         q, k, v = (self.to_q(x), *torch.chunk(self.to_kv(context), chunks=2, dim=-1))
 
+        attn_metadata = None
         if exists(context_mask):
-            # Mask out cross-attention for padding tokens
-            mask = repeat(context_mask, "b m -> b m d", d=v.shape[-1])
-            k, v = k * mask, v * mask
+            # True = valid key position (SDPA / diffusion backends key-padding convention).
+            attn_metadata = AttentionMetadata(
+                attn_mask=context_mask.to(device=k.device, dtype=torch.bool),
+            )
 
-        # Compute and return attention
-        return self.attention(q, k, v, is_causal=self.causal or causal)
+        return self.attention(
+            q,
+            k,
+            v,
+            is_causal=self.causal or bool(causal),
+            attn_metadata=attn_metadata,
+        )
 
 
 def FeedForward(features: int, multiplier: int) -> nn.Module:

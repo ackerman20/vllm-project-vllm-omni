@@ -17,12 +17,6 @@ from vllm.model_executor.models.utils import WeightsMapper
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.layer import Attention as DiffusionAttention
 
-try:
-    import natten
-except ImportError:
-    natten = None
-
-
 # Copied and modified from https://github.com/lucidrains/x-transformers/blob/main/x_transformers/attend.py under MIT License
 # License can be found in LICENSES/LICENSE_XTRANSFORMERS.txt
 
@@ -327,7 +321,6 @@ class Attention(nn.Module):
         causal = False,
         zero_init_output=True,
         qk_norm: Literal['l2', 'ln', 'none'] = 'none',
-        natten_kernel_size = None
     ):
         super().__init__()
         self.dim = dim
@@ -355,11 +348,6 @@ class Attention(nn.Module):
         if self.qk_norm == "ln":
             self.q_norm = VLLMLayerNorm(dim_heads, eps=1e-6)
             self.k_norm = VLLMLayerNorm(dim_heads, eps=1e-6)
-
-        # Using 1d neighborhood attention
-        self.natten_kernel_size = natten_kernel_size
-        if natten_kernel_size is not None:
-            return
 
         # vLLM-Omni diffusion attention (Flash / Sage / SDPA per DIFFUSION_ATTENTION_BACKEND)
         n_kv = self.kv_heads if self.kv_heads != self.num_heads else None
@@ -467,50 +455,32 @@ class Attention(nn.Module):
         if len(masks) > 0:
             final_attn_mask = ~or_reduce(masks)
 
-        n, device = q.shape[-2], q.device
+        n = q.shape[-2]
 
         causal = self.causal if causal is None else causal
 
         if n == 1 and causal:
             causal = False
 
-        if self.natten_kernel_size is not None:
-            if natten is None:
-                raise ImportError('natten not installed, please install natten to use neighborhood attention')
-            
-            dtype_in = q.dtype
-            q, k, v = map(lambda t: t.to(torch.float32), (q, k, v))
-
-            attn = natten.functional.natten1dqk(q, k, kernel_size = self.natten_kernel_size, dilation=1)
-
-            if final_attn_mask is not None:
-                attn = attn.masked_fill(final_attn_mask, -torch.finfo(attn.dtype).max)
-
-            attn = F.softmax(attn, dim=-1, dtype=torch.float32)
-
-            out = natten.functional.natten1dav(attn, v, kernel_size = self.natten_kernel_size, dilation=1).to(dtype_in)
-
-        else:
-            key_len = k.shape[-2]
-            attn_mask_2d = self._to_key_padding_mask(
-                final_attn_mask, batch=q.shape[0], key_len=key_len
+        key_len = k.shape[-2]
+        attn_mask_2d = self._to_key_padding_mask(
+            final_attn_mask, batch=q.shape[0], key_len=key_len
+        )
+        if final_attn_mask is not None and attn_mask_2d is None:
+            raise NotImplementedError(
+                "AudioX Attention: mask cannot be expressed as a key-padding mask [B, K] "
+                "for vLLM-Omni DiffusionAttention (expected broadcast [B,1,1,K] or [B,K])."
             )
-            if final_attn_mask is not None and attn_mask_2d is None:
-                raise NotImplementedError(
-                    "AudioX Attention: mask cannot be expressed as a key-padding mask [B, K] "
-                    "for vLLM-Omni DiffusionAttention (expected broadcast [B,1,1,K] or [B,K])."
-                )
-            else:
-                q_bsn = q.transpose(1, 2)
-                k_bsn = k.transpose(1, 2)
-                v_bsn = v.transpose(1, 2)
-                attn_metadata = None
-                if attn_mask_2d is not None and not bool(torch.all(attn_mask_2d)):
-                    attn_metadata = AttentionMetadata(attn_mask=attn_mask_2d)
-                out = self.diffusion_attn(
-                    q_bsn, k_bsn, v_bsn, attn_metadata=attn_metadata
-                )
-                out = out.transpose(1, 2)
+        q_bsn = q.transpose(1, 2)
+        k_bsn = k.transpose(1, 2)
+        v_bsn = v.transpose(1, 2)
+        attn_metadata = None
+        if attn_mask_2d is not None and not bool(torch.all(attn_mask_2d)):
+            attn_metadata = AttentionMetadata(attn_mask=attn_mask_2d)
+        out = self.diffusion_attn(
+            q_bsn, k_bsn, v_bsn, attn_metadata=attn_metadata
+        )
+        out = out.transpose(1, 2)
 
         # merge heads
         out = rearrange(out, ' b h n d -> b n (h d)')

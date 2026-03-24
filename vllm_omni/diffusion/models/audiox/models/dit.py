@@ -5,7 +5,6 @@ import torch
 from einops import rearrange
 from torch import nn
 from torch.nn import functional as F
-from x_transformers import ContinuousTransformerWrapper, Encoder
 
 from .blocks import FourierFeatures
 from .transformer import ContinuousTransformer, ContinuousMMDiTTransformer
@@ -23,7 +22,7 @@ class DiffusionTransformer(nn.Module):
         prepend_cond_dim=0,
         depth=12,
         num_heads=8,
-        transformer_type: tp.Literal["x-transformers", "continuous_transformer"] = "x-transformers",
+        transformer_type: tp.Literal["continuous_transformer"] = "continuous_transformer",
         condition_mask_type: None = None,
         global_cond_type: tp.Literal["prepend", "adaLN"] = "prepend",
         **kwargs):
@@ -80,54 +79,32 @@ class DiffusionTransformer(nn.Module):
 
         # Transformer
 
-        self.transformer_type = transformer_type
         self.condition_mask_type = condition_mask_type
-        
         self.global_cond_type = global_cond_type
 
-        if self.transformer_type == "x-transformers":
-            self.transformer = ContinuousTransformerWrapper(
-                dim_in=dim_in * patch_size,
-                dim_out=io_channels * patch_size,
-                max_seq_len=0, #Not relevant without absolute positional embeds
-                attn_layers = Encoder(
-                    dim=embed_dim,
-                    depth=depth,
-                    heads=num_heads,
-                    attn_flash = True,
-                    cross_attend = cond_token_dim > 0,
-                    dim_context=None if cond_embed_dim == 0 else cond_embed_dim,
-                    zero_init_branch_output=True,
-                    use_abs_pos_emb = False,
-                    rotary_pos_emb=True,
-                    ff_swish = True,
-                    ff_glu = True,
-                    **kwargs
-                )
+        if transformer_type != "continuous_transformer":
+            raise ValueError(
+                f"transformer_type={transformer_type!r} is not supported for DiffusionTransformer "
+                "(only 'continuous_transformer'; legacy 'x-transformers' was removed)."
             )
 
-        elif self.transformer_type == "continuous_transformer":
+        global_dim = None
 
-            global_dim = None
+        if self.global_cond_type == "adaLN":
+            # The global conditioning is projected to the embed_dim already at this point
+            global_dim = embed_dim
 
-            if self.global_cond_type == "adaLN":
-                # The global conditioning is projected to the embed_dim already at this point
-                global_dim = embed_dim
-
-            self.transformer = ContinuousTransformer(
-                dim=embed_dim,
-                depth=depth,
-                dim_heads=embed_dim // num_heads,
-                dim_in=dim_in * patch_size,
-                dim_out=io_channels * patch_size,
-                cross_attend = cond_token_dim > 0,
-                cond_token_dim = cond_embed_dim,
-                global_cond_dim=global_dim,
-                **kwargs
-            )
-             
-        else:
-            raise ValueError(f"Unknown transformer type: {self.transformer_type}")
+        self.transformer = ContinuousTransformer(
+            dim=embed_dim,
+            depth=depth,
+            dim_heads=embed_dim // num_heads,
+            dim_in=dim_in * patch_size,
+            dim_out=io_channels * patch_size,
+            cross_attend=cond_token_dim > 0,
+            cond_token_dim=cond_embed_dim,
+            global_cond_dim=global_dim,
+            **kwargs,
+        )
 
         self.preprocess_conv = nn.Conv1d(dim_in, dim_in, 1, bias=False)
         nn.init.zeros_(self.preprocess_conv.weight)
@@ -212,16 +189,20 @@ class DiffusionTransformer(nn.Module):
         if self.patch_size > 1: # self.patch_size==1
             x = rearrange(x, "b (t p) c -> b t (c p)", p=self.patch_size)
 
-        if self.transformer_type == "x-transformers":
-            output = self.transformer(x, prepend_embeds=prepend_inputs, context=cross_attn_cond, context_mask=cross_attn_cond_mask, mask=mask, prepend_mask=prepend_mask, **extra_args, **kwargs)
-        elif self.transformer_type == "continuous_transformer": # self.transformer_type == "continuous_transformer"
+        output = self.transformer(
+            x,
+            prepend_embeds=prepend_inputs,
+            context=cross_attn_cond,
+            context_mask=cross_attn_cond_mask,
+            mask=mask,
+            prepend_mask=prepend_mask,
+            return_info=return_info,
+            **extra_args,
+            **kwargs,
+        )
 
-            output = self.transformer(x, prepend_embeds=prepend_inputs, context=cross_attn_cond, context_mask=cross_attn_cond_mask, mask=mask, prepend_mask=prepend_mask, return_info=return_info, **extra_args, **kwargs)
-
-            if return_info:
-                output, info = output
-        elif self.transformer_type == "mm_transformer":
-            output = self.transformer(x, context=cross_attn_cond, mask=mask, context_mask=cross_attn_cond_mask, **extra_args, **kwargs)
+        if return_info:
+            output, info = output
 
         output = rearrange(output, "b t c -> b c t")[:,:,prepend_length:]
 
@@ -401,7 +382,7 @@ class MMDiffusionTransformer(nn.Module):
         depth=12,
         fusion_depth=6,
         num_heads=8,
-        transformer_type: tp.Literal["x-transformers", "continuous_transformer"] = "x-transformers",
+        transformer_type: tp.Literal["continuous_transformer"] = "continuous_transformer",
         condition_mask_type: None = None,
         global_cond_type: tp.Literal["prepend", "adaLN"] = "prepend",
         **kwargs):
@@ -458,67 +439,33 @@ class MMDiffusionTransformer(nn.Module):
 
         # Transformer
 
-        self.transformer_type = transformer_type
         self.condition_mask_type = condition_mask_type
-        
         self.global_cond_type = global_cond_type
 
-        if self.transformer_type == "x-transformers":
-            self.transformer = ContinuousTransformerWrapper(
-                dim_in=dim_in * patch_size,
-                dim_out=io_channels * patch_size,
-                max_seq_len=0, #Not relevant without absolute positional embeds
-                attn_layers = Encoder(
-                    dim=embed_dim,
-                    depth=depth,
-                    heads=num_heads,
-                    attn_flash = True,
-                    cross_attend = cond_token_dim > 0,
-                    dim_context=None if cond_embed_dim == 0 else cond_embed_dim,
-                    zero_init_branch_output=True,
-                    use_abs_pos_emb = False,
-                    rotary_pos_emb=True,
-                    ff_swish = True,
-                    ff_glu = True,
-                    **kwargs
-                )
+        if transformer_type != "continuous_transformer":
+            raise ValueError(
+                f"transformer_type={transformer_type!r} is not supported for MMDiffusionTransformer "
+                "(only 'continuous_transformer'; legacy 'x-transformers' was removed)."
             )
 
-        elif self.transformer_type == "continuous_transformer":
+        global_dim = None
 
-            global_dim = None
+        if self.global_cond_type == "adaLN":
+            # The global conditioning is projected to the embed_dim already at this point
+            global_dim = embed_dim
 
-            if self.global_cond_type == "adaLN":
-                # The global conditioning is projected to the embed_dim already at this point
-                global_dim = embed_dim
-
-            self.transformer = ContinuousMMDiTTransformer(
-                dim=embed_dim,
-                depth=depth,
-                fusion_depth=fusion_depth,
-                dim_heads=embed_dim // num_heads,
-                dim_in=dim_in * patch_size,
-                dim_out=io_channels * patch_size,
-                cross_attend = cond_token_dim > 0,
-                cond_token_dim = cond_embed_dim,
-                global_cond_dim=global_dim,
-                **kwargs
-            )
-
-            # self.transformer = ContinuousTransformer(
-            #     dim=embed_dim,
-            #     depth=depth,
-            #     dim_heads=embed_dim // num_heads,
-            #     dim_in=dim_in * patch_size,
-            #     dim_out=io_channels * patch_size,
-            #     cross_attend = cond_token_dim > 0,
-            #     cond_token_dim = cond_embed_dim,
-            #     global_cond_dim=global_dim,
-            #     **kwargs
-            # )
-             
-        else:
-            raise ValueError(f"Unknown transformer type: {self.transformer_type}")
+        self.transformer = ContinuousMMDiTTransformer(
+            dim=embed_dim,
+            depth=depth,
+            fusion_depth=fusion_depth,
+            dim_heads=embed_dim // num_heads,
+            dim_in=dim_in * patch_size,
+            dim_out=io_channels * patch_size,
+            cross_attend=cond_token_dim > 0,
+            cond_token_dim=cond_embed_dim,
+            global_cond_dim=global_dim,
+            **kwargs,
+        )
 
         self.preprocess_conv = nn.Conv1d(dim_in, dim_in, 1, bias=False)
         nn.init.zeros_(self.preprocess_conv.weight)
@@ -596,16 +543,20 @@ class MMDiffusionTransformer(nn.Module):
 
         if self.patch_size > 1: # self.patch_size==1
             x = rearrange(x, "b (t p) c -> b t (c p)", p=self.patch_size)
-        if self.transformer_type == "x-transformers":
-            output = self.transformer(x, prepend_embeds=prepend_inputs, context=cross_attn_cond, context_mask=cross_attn_cond_mask, mask=mask, prepend_mask=prepend_mask, **extra_args, **kwargs)
-        elif self.transformer_type == "continuous_transformer": # self.transformer_type == "continuous_transformer"
+        output = self.transformer(
+            x,
+            prepend_embeds=prepend_inputs,
+            context=cross_attn_cond,
+            context_mask=cross_attn_cond_mask,
+            mask=mask,
+            prepend_mask=prepend_mask,
+            return_info=return_info,
+            **extra_args,
+            **kwargs,
+        )
 
-            output = self.transformer(x, prepend_embeds=prepend_inputs, context=cross_attn_cond, context_mask=cross_attn_cond_mask, mask=mask, prepend_mask=prepend_mask, return_info=return_info, **extra_args, **kwargs)
-
-            if return_info:
-                output, info = output
-        elif self.transformer_type == "mm_transformer":
-            output = self.transformer(x, context=cross_attn_cond, mask=mask, context_mask=cross_attn_cond_mask, **extra_args, **kwargs)
+        if return_info:
+            output, info = output
 
         output = rearrange(output, "b t c -> b c t")[:,:,prepend_length:]
 
