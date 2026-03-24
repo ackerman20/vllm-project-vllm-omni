@@ -11,15 +11,12 @@ def create_model_from_config(model_config):
     elif model_type == 'diffusion_uncond':
         from .diffusion import create_diffusion_uncond_from_config
         return create_diffusion_uncond_from_config(model_config)
-    elif model_type == 'diffusion_cond' or model_type == 'diffusion_cond_inpaint' or model_type == "diffusion_prior":
+    elif model_type == 'diffusion_cond' or model_type == 'diffusion_cond_inpaint':
         from .diffusion import create_diffusion_cond_from_config
         return create_diffusion_cond_from_config(model_config)
     elif model_type == 'diffusion_autoencoder':
         from .autoencoders import create_diffAE_from_config
         return create_diffAE_from_config(model_config)
-    elif model_type == 'lm':
-        from .lm import create_audio_lm_from_config
-        return create_audio_lm_from_config(model_config)
     else:
         raise NotImplementedError(f'Unknown model type: {model_type}')
 
@@ -48,19 +45,6 @@ def create_pretransform_from_config(pretransform_config, sample_rate):
         chunked = pretransform_config.get("chunked", False)
 
         pretransform = AutoencoderPretransform(autoencoder, scale=scale, model_half=model_half, iterate_batch=iterate_batch, chunked=chunked)
-    elif pretransform_type == 'wavelet':
-        from .pretransforms import WaveletPretransform
-
-        wavelet_config = pretransform_config["config"]
-        channels = wavelet_config["channels"]
-        levels = wavelet_config["levels"]
-        wavelet = wavelet_config["wavelet"]
-
-        pretransform = WaveletPretransform(channels, levels, wavelet)
-    elif pretransform_type == 'pqmf':
-        from .pretransforms import PQMFPretransform
-        pqmf_config = pretransform_config["config"]
-        pretransform = PQMFPretransform(**pqmf_config)
     elif pretransform_type == 'dac_pretrained':
         from .pretransforms import PretrainedDACPretransform
         pretrained_dac_config = pretransform_config["config"]

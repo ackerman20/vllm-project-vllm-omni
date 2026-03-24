@@ -124,7 +124,7 @@ def download_weights(
     output_dir.mkdir(parents=True, exist_ok=True)
     allow = ["config.json", "model.ckpt", "README.md", ".gitattributes"]
     if full:
-        allow.extend(["VAE.ckpt", "synchformer_state_dict.pth"])
+        allow.extend(["VAE.ckpt"])
     _timed_hf_download(repo_id, output_dir, allow_patterns=allow)
     _write_bundle_metadata(output_dir)
 

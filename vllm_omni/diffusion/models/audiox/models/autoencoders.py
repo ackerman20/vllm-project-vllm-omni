@@ -695,14 +695,6 @@ def create_encoder_from_config(encoder_config: Dict[str, Any]):
         dac_config = encoder_config["config"]
 
         encoder = DACEncoderWrapper(**dac_config)
-    elif encoder_type == "local_attn":
-        from .local_attention import TransformerEncoder1D
-
-        local_attn_config = encoder_config["config"]
-
-        encoder = TransformerEncoder1D(
-            **local_attn_config
-        )
     else:
         raise ValueError(f"Unknown encoder type {encoder_type}")
     
@@ -731,14 +723,6 @@ def create_decoder_from_config(decoder_config: Dict[str, Any]):
         dac_config = decoder_config["config"]
 
         decoder = DACDecoderWrapper(**dac_config)
-    elif decoder_type == "local_attn":
-        from .local_attention import TransformerDecoder1D
-
-        local_attn_config = decoder_config["config"]
-
-        decoder = TransformerDecoder1D(
-            **local_attn_config
-        )
     else:
         raise ValueError(f"Unknown decoder type {decoder_type}")
     

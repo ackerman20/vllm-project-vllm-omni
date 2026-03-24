@@ -766,15 +766,11 @@ def create_diffusion_cond_from_config(config: tp.Dict[str, tp.Any]):
         extra_kwargs["gate"] = gate
         extra_kwargs["gate_type"] = gate_type
         extra_kwargs["gate_type_config"] = gate_type_config
+    else:
+        raise NotImplementedError(
+            f"create_diffusion_cond_from_config only supports diffusion_cond / diffusion_cond_inpaint; got {model_type!r}"
+        )
 
-    elif model_type == "diffusion_prior":
-        prior_type = model_config.get("prior_type", None)
-        assert prior_type is not None, "Must specify prior_type in diffusion prior model config"
-
-        if prior_type == "mono_stereo":
-            from .diffusion_prior import MonoToStereoDiffusionPrior
-            wrapper_fn = MonoToStereoDiffusionPrior
-            
     return wrapper_fn(
         diffusion_model,
         conditioner,
