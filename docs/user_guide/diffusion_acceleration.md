@@ -84,6 +84,12 @@ The following table shows which models are currently supported by each accelerat
 | **LTX-2** | `Lightricks/LTX-2` | ❌ | ✅ | ✅ | ✅ | ✅ | ❌ | ❌ |
 | **DreamID-Omni** | `XuGuo699/DreamID-Omni` | ❌ | ❌ | ❌ | ❌ | ✅ | ❌ | ❌ |
 
+### AudioGen
+
+| Model | Model Identifier | TeaCache | Cache-DiT | Ulysses-SP | Ring-Attention | CFG-Parallel | Tensor-Parallel |
+|-------|------------------|:--------:|:---------:|:----------:|:--------------:|:------------:|:---------------:|
+| **Stable-Audio-Open** | `stabilityai/stable-audio-open-1.0` |  | ✅ |  |  |  |  |
+
 ### Quantization
 
 | Model | Model Identifier | FP8 | Int8 |
