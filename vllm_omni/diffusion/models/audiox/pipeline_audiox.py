@@ -16,6 +16,7 @@ from vllm.model_executor.models.utils import AutoWeightsLoader
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.distributed.utils import get_local_device
+from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.models.audiox.patch import (
     patch_audio_autoencoder_empty_features,
     patch_k_diffusion_sample_dpmpp_3m_sde,
@@ -28,6 +29,17 @@ from vllm_omni.diffusion.request import OmniDiffusionRequest
 _VIDEO_ONLY_TASKS = frozenset({"v2a", "v2m"})
 _TEXT_VIDEO_TASKS = frozenset({"tv2a", "tv2m"})
 _VIDEO_CONDITIONED_TASKS = _VIDEO_ONLY_TASKS | _TEXT_VIDEO_TASKS
+
+
+def get_audiox_post_process_func(_od_config: OmniDiffusionConfig):
+    """Post-process AudioX waveforms for the diffusion engine (CPU float numpy, like Stable Audio)."""
+
+    def post_process_func(audio: torch.Tensor, output_type: str = "np"):
+        if output_type in ("latent", "pt"):
+            return audio
+        return audio.detach().cpu().float().numpy()
+
+    return post_process_func
 
 
 def _resolve_audiox_rel_ckpt_paths(obj: Any, model_root: str) -> None:
@@ -148,7 +160,7 @@ def _mm_path_lookup(
     return extra.get(single_key)
 
 
-class AudioXPipeline(nn.Module, SupportAudioOutput):
+class AudioXPipeline(nn.Module, SupportAudioOutput, DiffusionPipelineProfilerMixin):
     """AudioX conditional diffusion (registry pipeline; weights via ``weights_sources`` + ``load_weights``).
 
     Tasks (``audiox_task`` on sampling params):
@@ -168,6 +180,7 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
     """
 
     support_audio_output: ClassVar[bool] = True
+    _PROFILER_TARGETS: ClassVar[list[str]] = ["diffuse"]
     # ``CLIPWithSyncWithEmptyFeatureConditioner`` hard-codes ``duration = 10`` (seconds) and a positional
     # embedding of length ``duration * video_fps`` (see ``audiox/models/conditioners.py``). Video tensors
     # must match that length or forward fails (e.g. ``video_hidden += Temp_pos_embedding``).
@@ -188,6 +201,7 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
         super().__init__()
         del prefix
         self.od_config = od_config
+        self.parallel_config = od_config.parallel_config
         self.device = get_local_device()
         if od_config.model is None:
             raise ValueError("AudioXPipeline requires od_config.model (directory with config.json and model.ckpt).")
@@ -249,6 +263,11 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
         self._target_fps = int(self._model_config.get("video_fps", 5))
         self._model_type = self._model_config.get("model_type", "diffusion_cond")
         self._audio_conditioning_samples = audio_conditioning_samples
+
+        self.setup_diffusion_pipeline_profiler(
+            profiler_targets=list(self._PROFILER_TARGETS),
+            enable_diffusion_pipeline_profiler=od_config.enable_diffusion_pipeline_profiler,
+        )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load AudioX checkpoint shards from ``weights`` (from ``DiffusersPipelineLoader.get_all_weights``)."""
@@ -389,6 +408,40 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
             tensors.append(vt.to(device=device, dtype=cond_dtype))
         return tensors
 
+    def diffuse(
+        self,
+        *,
+        steps: int,
+        guidance_scale: float,
+        conditioning: list[dict[str, Any]],
+        negative_conditioning: list[dict[str, Any]] | None,
+        batch_size: int,
+        sampler_type: str,
+        sigma_min: float,
+        sigma_max: float,
+        seed: int,
+        cfg_rescale: float,
+    ) -> torch.Tensor:
+        """Run k-diffusion sampling (profiled when ``enable_diffusion_pipeline_profiler`` is set)."""
+        return self._generate_diffusion_cond(
+            self._model,
+            steps=steps,
+            cfg_scale=guidance_scale,
+            conditioning=conditioning,
+            negative_conditioning=negative_conditioning,
+            batch_size=batch_size,
+            sample_size=self._sample_size,
+            sample_rate=self._sample_rate,
+            seed=seed,
+            device=self.device,
+            sampler_type=sampler_type,
+            sigma_min=sigma_min,
+            sigma_max=sigma_max,
+            init_audio=None,
+            mask_args=None,
+            scale_phi=cfg_rescale,
+        )
+
     def forward(
         self,
         req: OmniDiffusionRequest,
@@ -486,23 +539,21 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
         if self._model_type != "diffusion_cond":
             raise NotImplementedError(f"AudioXPipeline only supports diffusion_cond for now, got {self._model_type}")
 
-        audio = self._generate_diffusion_cond(
-            self._model,
+        audio = self.diffuse(
             steps=steps,
-            cfg_scale=guidance_scale,
+            guidance_scale=guidance_scale,
             conditioning=conditioning,
             negative_conditioning=negative_conditioning,
             batch_size=batch_size,
-            sample_size=self._sample_size,
-            sample_rate=sample_rate,
-            seed=seed,
-            device=device,
             sampler_type=sampler_type,
             sigma_min=sigma_min,
             sigma_max=sigma_max,
-            init_audio=None,
-            mask_args=None,
-            scale_phi=cfg_rescale,
+            seed=seed,
+            cfg_rescale=cfg_rescale,
         )
 
-        return DiffusionOutput(output=audio, custom_output={"audiox_task": task_norm})
+        return DiffusionOutput(
+            output=audio,
+            custom_output={"audiox_task": task_norm},
+            stage_durations=self.stage_durations if getattr(self, "enable_diffusion_pipeline_profiler", False) else None,
+        )

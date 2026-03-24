@@ -22,10 +22,6 @@ try:
 except ImportError:
     natten = None
 
-def checkpoint(function, *args, **kwargs):
-    kwargs.setdefault("use_reentrant", False)
-    return torch.utils.checkpoint.checkpoint(function, *args, **kwargs)
-
 
 # Copied and modified from https://github.com/lucidrains/x-transformers/blob/main/x_transformers/attend.py under MIT License
 # License can be found in LICENSES/LICENSE_XTRANSFORMERS.txt
@@ -793,9 +789,9 @@ class ContinuousTransformer(nn.Module):
         if self.use_sinusoidal_emb or self.use_abs_pos_emb: # False
             x = x + self.pos_emb(x)
 
-        # Iterate over the transformer layers
-        for index, layer in enumerate(self.layers):
-            x = checkpoint(layer, x, rotary_pos_emb = rotary_pos_emb, global_cond=global_cond, **kwargs)
+        # Iterate over the transformer layers (no activation checkpointing — inference-only path)
+        for layer in self.layers:
+            x = layer(x, rotary_pos_emb=rotary_pos_emb, global_cond=global_cond, **kwargs)
 
             if return_info:
                 info["hidden_states"].append(x)

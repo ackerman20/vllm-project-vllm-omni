@@ -17,9 +17,6 @@ from .diffusion import ConditionedDiffusionModel, DAU1DCondWrapper, UNet1DCondWr
 from .factory import create_pretransform_from_config, create_bottleneck_from_config
 from .pretransforms import Pretransform
 
-def checkpoint(function, *args, **kwargs):
-    kwargs.setdefault("use_reentrant", False)
-    return torch.utils.checkpoint.checkpoint(function, *args, **kwargs)
 
 def get_activation(activation: Literal["elu", "snake", "none"], antialias=False, channels=None) -> nn.Module:
     if activation == "elu":
@@ -55,8 +52,6 @@ class ResidualUnit(nn.Module):
 
     def forward(self, x):
         res = x
-        
-        #x = checkpoint(self.layers, x)
         x = self.layers(x)
 
         return x + res
