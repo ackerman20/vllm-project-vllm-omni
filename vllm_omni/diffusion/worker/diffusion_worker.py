@@ -162,8 +162,6 @@ class DiffusionWorker:
                     custom_pipeline_name=custom_pipeline_name,
                 )
                 current_omni_platform.synchronize()
-                import gc
-
                 gc.collect()
         process_memory = get_process_gpu_memory(self.local_rank)
         if process_memory is not None:
@@ -266,6 +264,12 @@ class DiffusionWorker:
         return self.lora_manager.pin_adapter(adapter_id)
 
     def sleep(self, level: int = 1) -> bool:
+        """
+        Put the worker to sleep, offloading model weights.
+
+        Args:
+            level: Sleep level. Level 1 offloads weights, level 2 also saves buffers.
+        """
         from vllm.device_allocator.cumem import CuMemAllocator
 
         allocator = CuMemAllocator.get_instance()
@@ -279,6 +283,8 @@ class DiffusionWorker:
             model = self.model_runner.pipeline
             self._sleep_saved_buffers = {name: buffer.cpu().clone() for name, buffer in model.named_buffers()}
 
+        free_mem_before = current_omni_platform.get_free_memory()
+
         # Level 1: Offload weights; Level 2: Total Discard
         offload_tags = ("weights",) if level == 1 else tuple()
         allocator.sleep(offload_tags=offload_tags)
@@ -286,9 +292,16 @@ class DiffusionWorker:
         current_omni_platform.empty_cache()
         current_omni_platform.synchronize()
 
+        free_mem_after = current_omni_platform.get_free_memory()
+        total_mem = current_omni_platform.get_device_total_memory()
+        phys_freed_bytes = max(0, free_mem_after - free_mem_before)
+        phys_used_bytes = total_mem - free_mem_after
+
         if usage_before > 0:
             logger.info(
-                f"[Worker {self.rank}] Sleep Level {level} scavenged {usage_before / GiB_bytes:.2f} GiB from GPU."
+                f"[Worker {self.rank}] Sleep Level {level}: "
+                f"physically freed {phys_freed_bytes / GiB_bytes:.2f} GiB, "
+                f"{phys_used_bytes / GiB_bytes:.2f} GiB is still use."
             )
         else:
             logger.info(f"[Worker {self.rank}] Sleep Level {level} completed (GPU was already empty).")

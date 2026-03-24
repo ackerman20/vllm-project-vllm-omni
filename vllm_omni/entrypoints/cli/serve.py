@@ -91,14 +91,11 @@ class OmniServeCommand(CLISubcommand):
             title="OmniConfig", description="Configuration for vLLM-Omni multi-stage and diffusion models."
         )
 
-        try:
-            omni_config_group.add_argument(
-                "--omni",
-                action="store_true",
-                help="Enable vLLM-Omni mode for multi-modal and diffusion models",
-            )
-        except argparse.ArgumentError:
-            pass
+        omni_config_group.add_argument(
+            "--omni",
+            action="store_true",
+            help="Enable vLLM-Omni mode for multi-modal and diffusion models",
+        )
 
         try:
             omni_config_group.add_argument(
