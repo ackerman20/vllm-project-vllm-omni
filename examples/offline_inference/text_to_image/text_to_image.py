@@ -237,6 +237,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Enable diffusion pipeline profiler to display stage durations.",
     )
+    parser.add_argument(
+        "--log-stats",
+        action="store_true",
+        help="Enable vLLM-Omni statistics logging.",
+    )
     return parser.parse_args()
 
 
@@ -327,6 +332,7 @@ def main():
         "enable_cpu_offload": args.enable_cpu_offload,
         "mode": "text-to-image",
         "enable_diffusion_pipeline_profiler": args.enable_diffusion_pipeline_profiler,
+        "log_stats": args.log_stats,
         **lora_args,
         **quant_kwargs,
     }

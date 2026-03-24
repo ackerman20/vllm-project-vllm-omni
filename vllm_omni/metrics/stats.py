@@ -5,6 +5,7 @@ from collections import defaultdict
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
+from numbers import Real
 from typing import Any
 
 from vllm.logger import init_logger
@@ -12,6 +13,18 @@ from vllm.logger import init_logger
 from vllm_omni.metrics.utils import _build_field_defs, _build_row, _format_table
 
 logger = init_logger(__name__)
+
+
+def _normalize_diffusion_metric_value(value: Any) -> int | float | None:
+    if value is None:
+        logger.debug("Skipping unsupported metric type: %s", type(value).__name__)
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, Real):
+        return float(value)
+    return None
 
 
 @dataclass
@@ -39,7 +52,7 @@ class StageRequestStats:
     final_output_type: str | None = None
     request_id: str | None = None
     postprocess_time_ms: float = 0.0
-    diffusion_metrics: dict[str, int] = None
+    diffusion_metrics: dict[str, int | float] = None
     audio_generated_frames: int = 0
 
     @property
@@ -279,8 +292,8 @@ class OrchestratorAggregator:
             # 1. Accumulate metrics from stage stats
             if _m is not None:
                 self.accumulated_gen_time_ms[req_id][stage_id] += _m.stage_gen_time_ms
-                self.accumulate_diffusion_metrics(stage_type, req_id, engine_outputs)
                 if finished:
+                    self.accumulate_diffusion_metrics(stage_type, req_id, engine_outputs)
                     self.on_stage_metrics(stage_id, req_id, _m, final_output_type)
 
             # 2. No output to yield, nothing more to do
@@ -328,11 +341,21 @@ class OrchestratorAggregator:
         stats.stage_id = stage_id
         stats.request_id = req_id
         stats.final_output_type = final_output_type
-        stats.diffusion_metrics = (
-            {k: int(v) for k, v in self.diffusion_metrics.pop(req_id, {}).items()}
-            if req_id in self.diffusion_metrics
-            else None
-        )
+        if req_id in self.diffusion_metrics:
+            normalized_metrics: dict[str, int | float] = {}
+            for key, value in self.diffusion_metrics.pop(req_id, {}).items():
+                normalized_value = _normalize_diffusion_metric_value(value)
+                if normalized_value is None:
+                    logger.debug(
+                        "Skipping unsupported metric value type: %s for key %s",
+                        type(value).__name__,
+                        key,
+                    )
+                    continue
+                normalized_metrics[key] = normalized_value
+            stats.diffusion_metrics = normalized_metrics
+        else:
+            stats.diffusion_metrics = None
         return stats
 
     def on_stage_metrics(
@@ -395,7 +418,15 @@ class OrchestratorAggregator:
             diffusion_metrics = diffusion_metrics[0]
         if diffusion_metrics:
             for key, value in diffusion_metrics.items():
-                self.diffusion_metrics[req_id][key] += value
+                normalized_value = _normalize_diffusion_metric_value(value)
+                if normalized_value is None:
+                    logger.debug(
+                        "Skipping unsupported metric value type: %s for key %s",
+                        type(value).__name__,
+                        key,
+                    )
+                    continue
+                self.diffusion_metrics[req_id][key] += normalized_value
 
     def on_forward(
         self,

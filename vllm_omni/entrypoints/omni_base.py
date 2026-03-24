@@ -255,13 +255,40 @@ class OmniBase:
             metrics.stage_first_ts[stage_id] = submit_ts if submit_ts is not None else now
         metrics.stage_last_ts[stage_id] = max(metrics.stage_last_ts[stage_id] or 0.0, now)
 
-        _m = result.get("metrics")
-        if finished and _m is not None:
-            metrics.on_stage_metrics(stage_id, req_id, _m)
-
         stage_meta = self.engine.get_stage_metadata(stage_id)
+        output_to_yield = None
+
         if not stage_meta["final_output"]:
+            metrics.process_stage_metrics(
+                result=result,
+                stage_type=stage_meta["stage_type"],
+                stage_id=stage_id,
+                req_id=req_id,
+                engine_outputs=engine_outputs,
+                finished=finished,
+                final_output_type=stage_meta["final_output_type"],
+                output_to_yield=None,
+            )
             return None
+
+        images = getattr(engine_outputs, "images", []) if stage_meta["final_output_type"] == "image" else []
+        output_to_yield = OmniRequestOutput(
+            stage_id=stage_id,
+            final_output_type=stage_meta["final_output_type"],
+            request_output=engine_outputs,
+            images=images,
+        )
+
+        metrics.process_stage_metrics(
+            result=result,
+            stage_type=stage_meta["stage_type"],
+            stage_id=stage_id,
+            req_id=req_id,
+            engine_outputs=engine_outputs,
+            finished=finished,
+            final_output_type=stage_meta["final_output_type"],
+            output_to_yield=output_to_yield,
+        )
 
         try:
             rid_key = str(req_id)
