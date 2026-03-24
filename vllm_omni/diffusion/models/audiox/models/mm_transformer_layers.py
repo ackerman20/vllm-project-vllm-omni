@@ -7,6 +7,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
 from einops.layers.torch import Rearrange
+from vllm.model_executor.layers.layernorm import RMSNorm
 
 from .mm_embeddings import apply_rope
 from .mm_blocks import MLP, ChannelLastConv1d, ConvMLP
@@ -14,18 +15,6 @@ from .mm_blocks import MLP, ChannelLastConv1d, ConvMLP
 
 def modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor):
     return x * (1 + scale) + shift
-
-
-class RMSNorm(nn.Module):
-    def __init__(self, hidden_size, eps=1e-6):
-        super().__init__()
-        self.scale = torch.ones(hidden_size)
-        self.eps = eps
-
-    def forward(self, x):
-        mean_sq = torch.mean(x**2, dim=-1, keepdim=True)
-        scale = torch.rsqrt(mean_sq + self.eps)
-        return x * scale
 
 
 def attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
@@ -48,10 +37,9 @@ class SelfAttention(nn.Module):
         self.nheads = nheads
 
         self.qkv = nn.Linear(dim, dim * 3, bias=True)
-        # self.q_norm = nn.RMSNorm(dim // nheads)
-        # self.k_norm = nn.RMSNorm(dim // nheads)
-        self.q_norm = RMSNorm(dim // nheads)
-        self.k_norm = RMSNorm(dim // nheads)
+        head_dim = dim // nheads
+        self.q_norm = RMSNorm(head_dim, eps=1e-6, has_weight=False)
+        self.k_norm = RMSNorm(head_dim, eps=1e-6, has_weight=False)
 
         self.split_into_heads = Rearrange('b n (h d j) -> b h n d j',
                                           h=nheads,
@@ -93,10 +81,9 @@ class CrossAttention(nn.Module):
 
         self.to_q = nn.Linear(dim, dim, bias=False)
         self.to_kv = nn.Linear(dim, dim * 2, bias=False)
-        # self.q_norm = nn.RMSNorm(dim // nheads)
-        # self.k_norm = nn.RMSNorm(dim // nheads)
-        self.q_norm = RMSNorm(dim // nheads)
-        self.k_norm = RMSNorm(dim // nheads)
+        head_dim = dim // nheads
+        self.q_norm = RMSNorm(head_dim, eps=1e-6, has_weight=False)
+        self.k_norm = RMSNorm(head_dim, eps=1e-6, has_weight=False)
 
         self.split_q_into_heads = Rearrange('b n (h d) -> b h n d',
                                           h=nheads,
@@ -206,66 +193,3 @@ class MMDitSingleBlock(nn.Module):
         x = self.post_attention(x, attn_out, x_conditions, context = context)
 
         return x
-
-
-class JointBlock(nn.Module):
-
-    def __init__(self, dim: int, nhead: int, mlp_ratio: float = 4.0, pre_only: bool = False):
-        super().__init__()
-        self.pre_only = pre_only
-        self.latent_block = MMDitSingleBlock(dim,
-                                             nhead,
-                                             mlp_ratio,
-                                             pre_only=False,
-                                             kernel_size=3,
-                                             padding=1)
-        self.clip_block = MMDitSingleBlock(dim,
-                                           nhead,
-                                           mlp_ratio,
-                                           pre_only=pre_only,
-                                           kernel_size=3,
-                                           padding=1)
-        self.text_block = MMDitSingleBlock(dim, nhead, mlp_ratio, pre_only=pre_only, kernel_size=1)
-
-    def forward(self, latent: torch.Tensor, clip_f: torch.Tensor, text_f: torch.Tensor,
-                global_c: torch.Tensor, extended_c: torch.Tensor, latent_rot: torch.Tensor,
-                clip_rot: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        # latent: BS * N1 * D
-        # clip_f: BS * N2 * D
-        # c: BS * (1/N) * D
-        x_qkv, x_mod = self.latent_block.pre_attention(latent, extended_c, latent_rot)
-        c_qkv, c_mod = self.clip_block.pre_attention(clip_f, global_c, clip_rot)
-        t_qkv, t_mod = self.text_block.pre_attention(text_f, global_c, rot=None)
-
-        latent_len = latent.shape[1]
-        clip_len = clip_f.shape[1]
-        text_len = text_f.shape[1]
-
-        joint_qkv = [torch.cat([x_qkv[i], c_qkv[i], t_qkv[i]], dim=2) for i in range(3)]
-
-        attn_out = attention(*joint_qkv)
-        x_attn_out = attn_out[:, :latent_len]
-        c_attn_out = attn_out[:, latent_len:latent_len + clip_len]
-        t_attn_out = attn_out[:, latent_len + clip_len:]
-
-        latent = self.latent_block.post_attention(latent, x_attn_out, x_mod)
-        if not self.pre_only:
-            clip_f = self.clip_block.post_attention(clip_f, c_attn_out, c_mod)
-            text_f = self.text_block.post_attention(text_f, t_attn_out, t_mod)
-
-        return latent, clip_f, text_f
-
-
-class FinalBlock(nn.Module):
-
-    def __init__(self, dim, out_dim):
-        super().__init__()
-        self.adaLN_modulation = nn.Sequential(nn.SiLU(), nn.Linear(dim, 2 * dim, bias=True))
-        self.norm = nn.LayerNorm(dim, elementwise_affine=False)
-        self.conv = ChannelLastConv1d(dim, out_dim, kernel_size=7, padding=3)
-
-    def forward(self, latent, c):
-        shift, scale = self.adaLN_modulation(c).chunk(2, dim=-1)
-        latent = modulate(self.norm(latent), shift, scale)
-        latent = self.conv(latent)
-        return latent
