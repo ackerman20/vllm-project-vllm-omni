@@ -11,6 +11,8 @@
 # descript-audio-codec pulls descript-audiotools, which pins protobuf<3.20; vLLM 0.18+
 # requires protobuf>=5.29.6. The second file re-pins protobuf after DAC installs.
 
+# Video-conditioned tasks (v2a, tv2a, …) load frames via decord; see video_io fallback if unavailable.
+decord>=0.6.0
 k-diffusion>=0.1.1.post1
 einops-exts>=0.0.4
 alias-free-torch>=0.0.6

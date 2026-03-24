@@ -62,9 +62,23 @@ def test_coerce_video_source_numpy_thwc():
     assert out.dtype == torch.float32
 
 
-@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not on PATH")
+def _can_decode_mp4_with_audiox_video_io() -> bool:
+    if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
+        return False
+    try:
+        import decord  # noqa: F401
+        return True
+    except ImportError:
+        pass
+    try:
+        from torchvision.io import read_video  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+@pytest.mark.skipif(not _can_decode_mp4_with_audiox_video_io(), reason="need ffmpeg+ffprobe and decord or torchvision.io")
 def test_read_audiox_video_from_path_mp4_decodes_and_pads(tmp_path: Path):
-    pytest.importorskip("decord")
     mp4 = tmp_path / "clip.mp4"
     subprocess.run(
         [
