@@ -21,6 +21,7 @@ from diffusers.schedulers import CosineDPMSolverMultistepScheduler
 from diffusers.utils.torch_utils import randn_tensor
 from torch import nn
 from transformers import T5EncoderModel, T5TokenizerFast
+from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size, get_tp_group
 from vllm.logger import init_logger
 from vllm.model_executor.models.utils import AutoWeightsLoader
 
@@ -212,6 +213,12 @@ class StableAudioPipeline(nn.Module, SupportAudioOutput, DiffusionPipelineProfil
         negative_attention_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Encode text prompt to embeddings."""
+
+        if negative_prompt_embeds is None:
+            negative_prompt_embeds = None
+        if negative_attention_mask is None:
+            negative_attention_mask = None
+
         if prompt is not None and isinstance(prompt, str):
             batch_size = 1
         elif prompt is not None and isinstance(prompt, list):
@@ -289,6 +296,7 @@ class StableAudioPipeline(nn.Module, SupportAudioOutput, DiffusionPipelineProfil
                 attention_mask = torch.cat([negative_attention_mask, attention_mask])
 
         # Project embeddings
+
         prompt_embeds = self.projection_model(
             text_hidden_states=prompt_embeds,
         ).text_hidden_states
@@ -296,7 +304,7 @@ class StableAudioPipeline(nn.Module, SupportAudioOutput, DiffusionPipelineProfil
         if attention_mask is not None:
             prompt_embeds = prompt_embeds * attention_mask.unsqueeze(-1).to(prompt_embeds.dtype)
 
-        return prompt_embeds
+        return prompt_embeds, negative_prompt_embeds
 
     def encode_duration(
         self,
@@ -306,7 +314,14 @@ class StableAudioPipeline(nn.Module, SupportAudioOutput, DiffusionPipelineProfil
         do_classifier_free_guidance: bool,
         batch_size: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Encode audio duration to conditioning tensors."""
+        """
+        Encode audio duration constraints into conditioning tensors.
+
+        Returns:
+            tuple[torch.Tensor, torch.Tensor]: The start and end duration hidden states,
+            both of shape `[batch_size, sequence_length, hidden_dim]`. Expanded
+            automatically if CFG is enabled.
+        """
         audio_start_in_s = [audio_start_in_s] if isinstance(audio_start_in_s, (int, float)) else audio_start_in_s
         audio_end_in_s = [audio_end_in_s] if isinstance(audio_end_in_s, (int, float)) else audio_end_in_s
 
@@ -341,18 +356,37 @@ class StableAudioPipeline(nn.Module, SupportAudioOutput, DiffusionPipelineProfil
         generator: torch.Generator | list[torch.Generator] | None,
         latents: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Prepare initial latent noise."""
+        """
+        Initialize starting noise latents on the CPU for cross-rank determinism.
+
+        Guarantees that Tensor Parallel workers generate mathematically identical
+        initial noise matrices, regardless of underlying GPU hardware quirks.
+        """
         shape = (batch_size, num_channels_vae, sample_size)
 
         if latents is None:
-            latents = randn_tensor(shape, generator=generator, device=device, dtype=dtype)
-        else:
-            latents = latents.to(device)
+            # Fixes hardware-level RNG desynchronization across Tensor Parallel ranks.
+            # PyTorch's `cuRAND` does not guarantee bit-for-bit identical tensors across
+            # different physical GPUs due to micro-thread scheduling variations.
+            # Reference: https://pytorch.org/docs/stable/notes/randomness.html
+            # By forcing generation on the Host CPU first, we guarantee strictly
+            # deterministic IEEE-754 bit-strings before transferring to the GPUs.
+            if isinstance(generator, list):
+                cpu_generator = [torch.Generator("cpu").manual_seed(g.initial_seed()) for g in generator]
+            else:
+                cpu_generator = torch.Generator("cpu").manual_seed(generator.initial_seed())
 
-        # Scale by scheduler's noise sigma
+            latents = randn_tensor(shape, generator=cpu_generator, device=torch.device("cpu"), dtype=dtype)
+            latents = latents.to(device)
+        else:
+            latents = latents.to(device=device, dtype=dtype)
+
+        # Scale the noise by the scheduler's initial sigma.
         latents = latents * self.scheduler.init_noise_sigma
+
         return latents
 
+    @torch.inference_mode()
     def forward(
         self,
         req: OmniDiffusionRequest,
@@ -403,10 +437,52 @@ class StableAudioPipeline(nn.Module, SupportAudioOutput, DiffusionPipelineProfil
         if req.sampling_params.guidance_scale_provided:
             guidance_scale = req.sampling_params.guidance_scale
 
+        # Force the SDE solver to build a new Brownian noise tree for this specific
+        # request. If omitted, consecutive API requests will reuse the previous
+        # request's noise state and ignore the new seed.
+        if hasattr(self.scheduler, "noise_sampler"):
+            self.scheduler.noise_sampler = None
+
+        # Fixes IPC (Inter-Process Communication) pointer crashes and SDE desynchronization.
+        # When users pass a `cuda:0` generator to a distributed pipeline, `cuda:1` workers
+        # cannot access the memory pointer, leading to unseeded fallbacks and audio static.
+        # We intercept the object, extract the raw seed, and rebuild localized generators.
         if generator is None:
             generator = req.sampling_params.generator
-        if generator is None and req.sampling_params.seed is not None:
-            generator = torch.Generator(device=self.device).manual_seed(req.sampling_params.seed)
+
+        active_seeds = []
+        if req.sampling_params.seed is not None:
+            active_seeds = [req.sampling_params.seed]
+        elif generator is not None:
+            if isinstance(generator, list):
+                active_seeds = [g.initial_seed() for g in generator]
+            else:
+                active_seeds = [generator.initial_seed()]
+        else:
+            # Generate a true random seed on Rank 0 and broadcast it to all other ranks.
+            # This ensures the generation is random, but the SDE math remains perfectly
+            # synchronized across all GPUs to prevent audio degradation.
+            tp_size = get_tensor_model_parallel_world_size()
+            tp_rank = get_tensor_model_parallel_rank()
+
+            if tp_rank == 0:
+                # Generate a random 32-bit integer seed
+                random_seed = torch.randint(0, 2**31 - 1, (1,), device=self.device, dtype=torch.long)
+            else:
+                random_seed = torch.empty((1,), device=self.device, dtype=torch.long)
+
+            if tp_size > 1:
+                tp_group = get_tp_group()
+                tp_group.broadcast(random_seed, src=0)
+
+            active_seeds = [random_seed.item()]
+
+        if len(active_seeds) > 1:
+            safe_generator = [torch.Generator(device=self.device).manual_seed(s) for s in active_seeds]
+        else:
+            safe_generator = torch.Generator(device=self.device).manual_seed(active_seeds[0])
+
+        generator = safe_generator
 
         # Get audio duration from request extra params or defaults
         audio_start_in_s = req.sampling_params.extra_args.get("audio_start_in_s", audio_start_in_s)
@@ -424,6 +500,8 @@ class StableAudioPipeline(nn.Module, SupportAudioOutput, DiffusionPipelineProfil
                 f"Requested audio length ({audio_end_in_s - audio_start_in_s}s) exceeds "
                 f"maximum ({max_audio_length_in_s}s)"
             )
+
+        num_waveforms_per_prompt = getattr(req.sampling_params, "num_outputs_per_prompt", num_waveforms_per_prompt)
 
         waveform_start = int(audio_start_in_s * self.vae.config.sampling_rate)
         waveform_end = int(audio_end_in_s * self.vae.config.sampling_rate)
@@ -452,7 +530,7 @@ class StableAudioPipeline(nn.Module, SupportAudioOutput, DiffusionPipelineProfil
         self._guidance_scale = guidance_scale
 
         # Encode prompt
-        prompt_embeds = self.encode_prompt(
+        prompt_embeds, negative_prompt_embeds = self.encode_prompt(
             prompt,
             device,
             do_classifier_free_guidance,
@@ -470,29 +548,30 @@ class StableAudioPipeline(nn.Module, SupportAudioOutput, DiffusionPipelineProfil
             batch_size,
         )
 
-        # Create combined embeddings
         text_audio_duration_embeds = torch.cat(
             [prompt_embeds, seconds_start_hidden_states, seconds_end_hidden_states],
             dim=1,
         )
+
         audio_duration_embeds = torch.cat(
             [seconds_start_hidden_states, seconds_end_hidden_states],
             dim=2,
         )
 
-        # Handle CFG without negative prompt
+        # Handle CFG when NO negative prompt was provided
         if do_classifier_free_guidance and negative_prompt_embeds is None and negative_prompt is None:
             negative_text_audio_duration_embeds = torch.zeros_like(text_audio_duration_embeds)
+
             text_audio_duration_embeds = torch.cat(
                 [negative_text_audio_duration_embeds, text_audio_duration_embeds],
                 dim=0,
             )
+
             audio_duration_embeds = torch.cat(
                 [audio_duration_embeds, audio_duration_embeds],
                 dim=0,
             )
 
-        # Duplicate for multiple waveforms per prompt
         bs_embed, seq_len, hidden_size = text_audio_duration_embeds.shape
         text_audio_duration_embeds = text_audio_duration_embeds.repeat(1, num_waveforms_per_prompt, 1)
         text_audio_duration_embeds = text_audio_duration_embeds.view(
@@ -504,13 +583,14 @@ class StableAudioPipeline(nn.Module, SupportAudioOutput, DiffusionPipelineProfil
             bs_embed * num_waveforms_per_prompt, -1, audio_duration_embeds.shape[-1]
         )
 
-        # Prepare timesteps
         self.scheduler.set_timesteps(num_inference_steps, device=device)
+
         timesteps = self.scheduler.timesteps
+
         self._num_timesteps = len(timesteps)
 
-        # Prepare latents
         num_channels_vae = self.transformer.config.in_channels
+
         latents = self.prepare_latents(
             batch_size * num_waveforms_per_prompt,
             num_channels_vae,
@@ -521,7 +601,6 @@ class StableAudioPipeline(nn.Module, SupportAudioOutput, DiffusionPipelineProfil
             latents,
         )
 
-        # Prepare rotary embeddings and move to device
         rotary_embedding = get_1d_rotary_pos_embed(
             self.rotary_embed_dim,
             latents.shape[2] + audio_duration_embeds.shape[1],
@@ -534,41 +613,68 @@ class StableAudioPipeline(nn.Module, SupportAudioOutput, DiffusionPipelineProfil
             rotary_embedding[1].to(device=device, dtype=latents.dtype),
         )
 
-        # Denoising loop
         for t in timesteps:
             self._current_timestep = t
 
-            # Expand latents for CFG
+            # Expand for CFG
             latent_model_input = torch.cat([latents] * 2) if do_classifier_free_guidance else latents
-            latent_model_input = self.scheduler.scale_model_input(latent_model_input, t)
 
-            # Predict noise
+            #
+            latent_model_input = self.scheduler.scale_model_input(
+                latent_model_input,
+                t,  # SCALAR
+            )
+
+            # Batched timestep only for transformer
+            timestep = torch.full(
+                (latent_model_input.shape[0],),
+                t,
+                device=device,
+                dtype=latents.dtype,
+            )
+
             noise_pred = self.transformer(
                 latent_model_input,
-                t.unsqueeze(0),
+                timestep,
                 encoder_hidden_states=text_audio_duration_embeds,
                 global_hidden_states=audio_duration_embeds,
                 rotary_embedding=rotary_embedding,
                 return_dict=False,
             )[0]
 
-            # Perform CFG
             if do_classifier_free_guidance:
                 noise_pred_uncond, noise_pred_text = noise_pred.chunk(2)
                 noise_pred = noise_pred_uncond + guidance_scale * (noise_pred_text - noise_pred_uncond)
 
-            # Scheduler step
-            latents = self.scheduler.step(noise_pred, t, latents).prev_sample
+            # Unlike ODE diffusion, this SDE scheduler requires `generator` at
+            # every step to seed the BrownianTreeNoiseSampler. If omitted, it
+            # falls back to system entropy and breaks determinism across ranks.
+            latents = self.scheduler.step(
+                noise_pred,
+                t,  # SCALAR
+                latents,
+                generator=generator,
+            ).prev_sample
 
         self._current_timestep = None
 
-        # Decode
         if output_type == "latent":
             audio = latents
         else:
-            # Convert latents to VAE dtype (VAE may use float32)
+            # Convert latents to VAE dtype (VAE uses float32)
             latents_for_vae = latents.to(dtype=self.vae.dtype)
-            audio = self.vae.decode(latents_for_vae).sample
+
+            # Memory Optimization: Decode latents in chunks to prevent VAE OOM spikes.
+            # Note: Safe default for 47s audio on T4.
+            chunk_size = 1
+            decoded_audio = []
+
+            for i in range(0, latents_for_vae.shape[0], chunk_size):
+                chunk = latents_for_vae[i : i + chunk_size]
+                decoded = self.vae.decode(chunk).sample
+                decoded_audio.append(decoded)
+
+            audio = torch.cat(decoded_audio, dim=0)
 
         # Trim to requested length
         audio = audio[:, :, waveform_start:waveform_end]

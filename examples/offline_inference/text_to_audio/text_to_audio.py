@@ -20,6 +20,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from vllm_omni.diffusion.data import DiffusionParallelConfig
 from vllm_omni.entrypoints.omni import Omni
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.platforms import current_omni_platform
@@ -91,9 +92,13 @@ def parse_args() -> argparse.Namespace:
         help="Sample rate for output audio (Stable Audio uses 44100 Hz).",
     )
     parser.add_argument(
+        "--tensor-parallel-size",
+        type=int,
+        default=1,
+        help="Number of GPUs used for tensor parallelism (TP).",
         "--enable-diffusion-pipeline-profiler",
         action="store_true",
-        help="Enable diffusion pipeline profiler to display stage durations.",
+        help="Enable diffusion pipeline profiler to display stage durations."
     )
     return parser.parse_args()
 
@@ -108,9 +113,7 @@ def save_audio(audio_data: np.ndarray, output_path: str, sample_rate: int = 4410
         try:
             import scipy.io.wavfile as wav
 
-            # Ensure audio is in the correct format for scipy
             if audio_data.dtype == np.float32 or audio_data.dtype == np.float64:
-                # Normalize to int16 range
                 audio_data = np.clip(audio_data, -1.0, 1.0)
                 audio_data = (audio_data * 32767).astype(np.int16)
             wav.write(output_path, sample_rate, audio_data)
@@ -129,6 +132,7 @@ def main():
     print("Stable Audio Open - Text-to-Audio Generation")
     print(f"{'=' * 60}")
     print(f"  Model: {args.model}")
+    print(f"  Tensor Parallel Size: {args.tensor_parallel_size}")
     print(f"  Prompt: {args.prompt}")
     print(f"  Negative prompt: {args.negative_prompt}")
     print(f"  Audio length: {args.audio_length}s")
@@ -137,19 +141,23 @@ def main():
     print(f"  Seed: {args.seed}")
     print(f"{'=' * 60}\n")
 
+    parallel_config = DiffusionParallelConfig(
+        tensor_parallel_size=args.tensor_parallel_size,
+
     # Initialize Omni with Stable Audio model
     omni = Omni(
         model=args.model,
         enable_diffusion_pipeline_profiler=args.enable_diffusion_pipeline_profiler,
     )
 
-    # Calculate audio end time
-    audio_end_in_s = args.audio_start + args.audio_length
+    omni = Omni(
+        model=args.model,
+        parallel_config=parallel_config,
+    )
 
-    # Time profiling for generation
+    audio_end_in_s = args.audio_start + args.audio_length
     generation_start = time.perf_counter()
 
-    # Generate audio
     outputs = omni.generate(
         {
             "prompt": args.prompt,
@@ -169,7 +177,6 @@ def main():
 
     generation_end = time.perf_counter()
     generation_time = generation_end - generation_start
-
     print(f"Total generation time: {generation_time:.2f} seconds")
 
     # Process and save audio
