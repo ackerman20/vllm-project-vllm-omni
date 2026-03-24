@@ -102,15 +102,18 @@ class DiffusionWorker:
         world_size = self.od_config.num_gpus
         rank = self.rank
 
-        # Set environment variables for distributed initialization
-        os.environ["MASTER_ADDR"] = "localhost"
-        os.environ["MASTER_PORT"] = str(self.od_config.master_port)
+        # Respect existing MASTER_ADDR/PORT (e.g., set by Ray executor)
+        if "MASTER_ADDR" not in os.environ:
+            os.environ["MASTER_ADDR"] = "localhost"
+        if "MASTER_PORT" not in os.environ:
+            os.environ["MASTER_PORT"] = str(self.od_config.master_port)
         os.environ["LOCAL_RANK"] = str(self.local_rank)
         os.environ["RANK"] = str(rank)
         os.environ["WORLD_SIZE"] = str(world_size)
 
-        # Setup device
-        self.device = current_omni_platform.get_torch_device(rank)
+        # Use local_rank (not rank) for device selection to support
+        # Ray's per-actor CUDA_VISIBLE_DEVICES remapping
+        self.device = current_omni_platform.get_torch_device(self.local_rank)
         current_omni_platform.set_device(self.device)
 
         # Create vllm_config for parallel configuration
@@ -555,15 +558,17 @@ class WorkerWrapperBase:
         base_worker_class: type = DiffusionWorker,
         worker_extension_cls: str | None = None,
         custom_pipeline_args: dict[str, Any] | None = None,
+        rank: int | None = None,
     ):
         """
         Initialize WorkerWrapperBase with support for worker extensions.
 
         Args:
-            gpu_id: GPU device ID
+            gpu_id: GPU device ID (used as local_rank)
             od_config: OmniDiffusionConfig configuration
             worker_extension_cls: Optional qualified name of worker extension class
             custom_pipeline_args: Optional arguments for custom pipeline initialization
+            rank: Global rank. If None, defaults to gpu_id.
         """
         self.gpu_id = gpu_id
         self.od_config = od_config
@@ -581,7 +586,7 @@ class WorkerWrapperBase:
         # sleep mode.
         self.worker = worker_class(
             local_rank=gpu_id,
-            rank=gpu_id,
+            rank=rank if rank is not None else gpu_id,
             od_config=od_config,
             skip_load_model=(self.custom_pipeline_args is not None),
         )
