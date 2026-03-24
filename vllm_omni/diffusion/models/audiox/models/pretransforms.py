@@ -182,30 +182,9 @@ class AudiocraftCompressionPretransform(Pretransform):
 
         assert False, "Audiocraft compression models do not support continuous encoding"
 
-        # latents = self.model.encoder(x)
-
-        # if self.quantize_on_decode:
-        #     output = latents
-        # else:
-        #     z, _, _, _, _ = self.model.quantizer(latents, n_quantizers=self.model.n_codebooks)
-        #     output = z
-        
-        # if self.scale != 1.0:
-        #     output = output / self.scale
-        
-        # return output
-
     def decode(self, z):
         
         assert False, "Audiocraft compression models do not support continuous decoding"
-
-        # if self.scale != 1.0:
-        #     z = z * self.scale
-
-        # if self.quantize_on_decode:
-        #     z, _, _, _, _ = self.model.quantizer(z, n_quantizers=self.model.n_codebooks)
-
-        # return self.model.decode(z)
 
     def tokenize(self, x):
         with torch.cuda.amp.autocast(enabled=False):

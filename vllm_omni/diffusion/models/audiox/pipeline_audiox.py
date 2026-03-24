@@ -20,6 +20,7 @@ from vllm_omni.diffusion.models.audiox.patch import (
     patch_audio_autoencoder_empty_features,
     patch_k_diffusion_sample_dpmpp_3m_sde,
 )
+from vllm_omni.diffusion.models.audiox.models.transformer import AUDIOX_LAYERNORM_WEIGHTS_MAPPER
 from vllm_omni.diffusion.models.audiox.utils import coerce_audio_reference, coerce_video_source
 from vllm_omni.diffusion.models.interface import SupportAudioOutput
 from vllm_omni.diffusion.request import OmniDiffusionRequest
@@ -252,7 +253,7 @@ class AudioXPipeline(nn.Module, SupportAudioOutput):
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load AudioX checkpoint shards from ``weights`` (from ``DiffusersPipelineLoader.get_all_weights``)."""
         loader = AutoWeightsLoader(self)
-        loader.load_weights(weights)
+        loader.load_weights(weights, mapper=AUDIOX_LAYERNORM_WEIGHTS_MAPPER)
 
         # Upstream AudioX inference is effectively float32 (e.g. T5 ``proj_out(embeddings.float())``).
         self._model.to(torch.float32)

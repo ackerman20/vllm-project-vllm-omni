@@ -203,7 +203,6 @@ def generate_diffusion_cond(
         pasteto = pastefrom + croplen
         cutpaste = init_audio.new_zeros(init_audio.shape)
         cutpaste[:, :, pastefrom:pasteto] = init_audio[:,:,cropfrom:cropto]
-        #print(cropfrom, cropto, pastefrom, pasteto)
         init_audio = cutpaste
         # Build a soft mask (list of floats 0 to 1, the size of the latent) from the given args
         mask = build_mask(sample_size, mask_args)
@@ -234,9 +233,6 @@ def generate_diffusion_cond(
             del sampler_kwargs["sampler_type"]
 
         sampled = sample_rf(model.model, noise, init_data=init_audio, steps=steps, **sampler_kwargs, **conditioning_inputs, **negative_conditioning_tensors, cfg_scale=cfg_scale, batch_cfg=True, rescale_cfg=True, device=device)
-        # {'sampler_type': 'dpmpp-3m-sde', 'sigma_min': 0.03, 'sigma_max': 500, 'callback': None, 'scale_phi': 0}
-    # v-diffusion: 
-    #sampled = sample(model.model, noise, steps, 0, **conditioning_tensors, embedding_scale=cfg_scale)
     del noise
     del conditioning_tensors
     del conditioning_inputs
@@ -276,5 +272,4 @@ def build_mask(sample_size, mask_args):
     # marination finishes the inpainting early in the denoising schedule, and lets audio get changed in the final rounds
     if marination > 0:        
         mask = mask * (1-marination) 
-    #print(mask)
     return mask

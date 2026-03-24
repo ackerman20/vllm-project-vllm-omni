@@ -154,9 +154,6 @@ class DiffusionTransformer(nn.Module):
         if global_embed is not None:
             # Project the global conditioning to the embedding dimension
             global_embed = self.to_global_embed(global_embed)
-            
-            # if len(global_embed.shape)==3:
-            #     global_embed = global_embed.mean(dim=1)
 
         prepend_inputs = None
         prepend_mask = None
@@ -218,15 +215,6 @@ class DiffusionTransformer(nn.Module):
         if self.transformer_type == "x-transformers":
             output = self.transformer(x, prepend_embeds=prepend_inputs, context=cross_attn_cond, context_mask=cross_attn_cond_mask, mask=mask, prepend_mask=prepend_mask, **extra_args, **kwargs)
         elif self.transformer_type == "continuous_transformer": # self.transformer_type == "continuous_transformer"
-
-            #     if self.condition_mask_type == "cat":
-            #         assert cross_attn_cond.shape[1] == 258, "cross_attn_cond shape[1] must be 258"
-
-            #         if condition_mask_choice == 0:
-            #             pass
-            #         elif condition_mask_choice == 1:
-            #         else:
-            #         # print(f'mask_choice:{condition_mask_choice}')
 
             output = self.transformer(x, prepend_embeds=prepend_inputs, context=cross_attn_cond, context_mask=cross_attn_cond_mask, mask=mask, prepend_mask=prepend_mask, return_info=return_info, **extra_args, **kwargs)
 
@@ -550,15 +538,10 @@ class MMDiffusionTransformer(nn.Module):
         prepend_cond_mask=None,
         return_info=False,
         **kwargs):
-        # if cross_attn_cond is not None:
-        #     cross_attn_cond = self.to_cond_embed(cross_attn_cond) # MLP endecoder, shape: [1, 130, 768]
-
         if global_embed is not None:
             # Project the global conditioning to the embedding dimension
             global_embed = self.to_global_embed(global_embed)
-            
-            # if len(global_embed.shape)==3:
-            #     global_embed = global_embed.mean(dim=1)
+
         prepend_inputs = None
         prepend_mask = None
         prepend_length = 0
@@ -688,11 +671,6 @@ class MMDiffusionTransformer(nn.Module):
                 null_embed = torch.zeros_like(prepend_cond, device=prepend_cond.device)
                 dropout_mask = torch.bernoulli(torch.full((prepend_cond.shape[0], 1, 1), cfg_dropout_prob, device=prepend_cond.device)).to(torch.bool)
                 prepend_cond = torch.where(dropout_mask, null_embed, prepend_cond)
-
-        # video_tokens = cross_attn_cond[:, :self.len_video_tokens, :]
-        # text_tokens = cross_attn_cond[:, self.len_video_tokens:self.len_video_tokens+self.len_text_tokens, :]
-        # audio_tokens = cross_attn_cond[:, self.len_video_tokens+self.len_text_tokens:, :]
-        # assert video_tokens.shape[1] + text_tokens.shape[1] + audio_tokens.shape[1] == cross_attn_cond.shape[1]
 
         if cfg_scale != 1.0 and (cross_attn_cond is not None or prepend_cond is not None):
             # Classifier-free guidance
