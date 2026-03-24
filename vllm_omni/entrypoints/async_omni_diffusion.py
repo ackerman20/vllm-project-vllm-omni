@@ -458,3 +458,14 @@ class AsyncOmniDiffusion:
             is_start,
             profile_prefix,
         )
+
+    def handle_sleep_task(self, task: Any) -> Any:
+        self.engine.sleep(level=getattr(task, "level", 2), task_id=getattr(task, "task_id", None))
+
+    def handle_wake_task(self, task: Any) -> Any:
+        self.engine.wake_up(tags=getattr(task, "tags", None), task_id=getattr(task, "task_id", None))
+
+    def try_collect(self) -> dict[str, Any] | None:
+        if self.engine:
+            return self.engine.try_collect()
+        return None

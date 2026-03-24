@@ -186,7 +186,7 @@ class StageDiffusionClient:
                 return await asyncio.wait_for(result, timeout=timeout)
             return await result
 
-        if method in {"sleep", "wake_up"}:
+        if method in {"handle_sleep_task", "handle_wake_task"}:
             loop = asyncio.get_running_loop()
             return await loop.run_in_executor(
                 self._engine._executor,

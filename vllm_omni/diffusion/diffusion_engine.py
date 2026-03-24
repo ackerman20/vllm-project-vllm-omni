@@ -3,6 +3,7 @@
 
 import threading
 import time
+import uuid
 from collections.abc import Iterable
 from typing import Any
 
@@ -75,6 +76,8 @@ class DiffusionEngine:
         self.scheduler: SchedulerInterface = scheduler or RequestScheduler()
         self.scheduler.initialize(od_config)
         self._rpc_lock = threading.Lock()
+
+        self.orchestrator = None
 
         try:
             self._dummy_run()
@@ -440,3 +443,49 @@ class DiffusionEngine:
         # TODO implement it
         logger.warning("DiffusionEngine abort is not implemented yet")
         pass
+
+    def sleep(self, level: int = 2, task_id: str | None = None) -> None:
+        task_id = task_id or str(uuid.uuid4())
+        logger.info(f"[Diffusion Engine] Attempting sleep {task_id} (Level: {level})...")
+        sleep_task = {"type": "sleep", "level": level, "task_id": task_id}
+        try:
+            self.executor.scheduler.mq.enqueue(sleep_task, timeout=2.0)
+            logger.info(f"[Diffusion Engine] Physical Sleep Command {task_id} dispatched via MQ.")
+        except Exception as e:
+            logger.warning(f"SHM Queue stuck during sleep ({e}), triggering side-channel POKE!")
+            if hasattr(self.executor, "wake_events"):
+                for ev in self.executor.wake_events:
+                    ev.set()
+            logger.info(f"[Diffusion Engine] Side-channel Event signaled for sleep {task_id}.")
+
+    def wake_up(self, tags: list[str] | None = None, task_id: str | None = None) -> None:
+        task_id = task_id or str(uuid.uuid4())
+        logger.info(f"[Diffusion Engine] Attempting wake-up {task_id}...")
+        try:
+            self.executor.scheduler.mq.enqueue({"type": "wake_up", "task_id": task_id, "tags": tags}, timeout=2.0)
+        except Exception as e:
+            logger.warning(f"SHM Queue stuck ({e}), triggering hardware-level Events!")
+            if hasattr(self.executor, "wake_events"):
+                for ev in self.executor.wake_events:
+                    ev.set()
+
+        logger.info(f"[Diffusion Engine] Physical Wake-up Command {task_id} dispatched.")
+
+    def try_collect(self) -> dict[str, Any] | None:
+        if not hasattr(self, "executor") or self.executor is None:
+            return None
+
+        executor = self.executor
+        scheduler = getattr(executor, "scheduler", None)
+        result_mq = getattr(scheduler, "result_mq", None) or getattr(executor, "result_mq", None)
+
+        if result_mq:
+            try:
+                res = result_mq.dequeue(timeout=0, indefinite=False)
+                if res is not None:
+                    if hasattr(res, "task_id"):
+                        return {"type": "ack", "ack": res}
+                    return res
+            except Exception:
+                return None
+        return None
