@@ -119,7 +119,7 @@ class ConditionedDiffusionModelWrapper(nn.Module):
         if gate:
 
             if gate_type == "MAF":
-                from .MAF import MAF_Block
+                from ..maf import MAF_Block
                 num_experts_per_modality = gate_type_config.get("num_experts_per_modality", 64)
                 num_heads = gate_type_config.get("num_heads", 12)
                 num_fusion_layers = gate_type_config.get("num_fusion_layers", 4)
