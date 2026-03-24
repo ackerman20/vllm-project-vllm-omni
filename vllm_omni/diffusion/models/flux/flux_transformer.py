@@ -183,7 +183,6 @@ class FluxAttention(torch.nn.Module):
                 quant_config=quant_config,
                 prefix=f"{prefix}.add_kv_proj",
             )
-
             self.to_add_out = RowParallelLinear(
                 self.inner_dim,
                 query_dim,

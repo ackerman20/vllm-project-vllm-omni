@@ -640,6 +640,27 @@ class OmniDiffusionConfig:
         elif self.max_cpu_loras < 1:
             raise ValueError("max_cpu_loras must be >= 1 for diffusion LoRA")
 
+    def __setattr__(self, name: str, value: object) -> None:
+        """Re-trigger quantization auto-detection when tf_model_config is set.
+
+        In the normal startup flow, ``OmniDiffusionConfig`` is constructed
+        *before* the transformer config.json is loaded from disk.
+        ``__post_init__`` therefore sees an empty ``TransformerConfig`` and
+        cannot auto-detect quantization.  When the caller later assigns
+        ``od_config.tf_model_config = TransformerConfig.from_dict(...)``, this
+        hook propagates the embedded ``quant_config`` to
+        ``self.quantization_config`` so that the worker receives it correctly.
+        """
+        object.__setattr__(self, name, value)
+        if name == "tf_model_config" and hasattr(self, "quantization_config"):
+            tf_cfg = value
+            if self.quantization_config is None and hasattr(tf_cfg, "quant_config") and tf_cfg.quant_config is not None:
+                object.__setattr__(self, "quantization_config", tf_cfg.quant_config)
+                logger.info(
+                    "Auto-detected quantization '%s' from model config",
+                    getattr(tf_cfg, "quant_method", None),
+                )
+
     def update_multimodal_support(self) -> None:
         self.supports_multimodal_inputs = self.model_class_name in {"QwenImageEditPlusPipeline"}
 
