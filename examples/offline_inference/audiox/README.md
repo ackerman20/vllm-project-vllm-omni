@@ -1,27 +1,35 @@
 # AudioX offline inference (vLLM-Omni)
 
-This folder runs [AudioX](https://github.com/ZeyueT/AudioX) through the `AudioXPipeline` integration: **Hugging Face weights**, optional **sample stock videos** (Pexels), and **`Omni()`** inference.
+This folder runs [AudioX](https://github.com/ZeyueT/AudioX) through the `AudioXPipeline` integration: **Hugging Face weights**, optional **sample stock videos** (Pexels), and **`Omni()`** inference. Inference code is **vendored** under `vllm_omni.diffusion.models.audiox` — you do **not** need a separate `AudioX` git clone or `AUDIOX_SRC`.
 
 ## Prerequisites
 
-1. **vLLM-Omni** with diffusion support.
-2. **Upstream AudioX** installed from a local clone (the `audiox` Python package is not on PyPI in the same form the pipeline expects):
+1. **vLLM** and **vLLM-Omni** (editable install from this repo) with diffusion enabled.
+2. **AudioX Python extras** (PyPI packages not in the core `requirements/common.txt`):
 
    ```bash
-   git clone https://github.com/ZeyueT/AudioX ~/AudioX
-   cd ~/AudioX && pip install -e .
+   # from repository root
+   pip install -e ".[audiox]"
+   pip install -r requirements/audiox-protobuf.txt
    ```
 
-   Install whatever extras you need for video decoding (for example `decord`, `torchaudio`).
+   Or: `pip install -r requirements/audiox.txt` then `pip install -r requirements/audiox-protobuf.txt`.
 
-3. **`AUDIOX_SRC`**: root of that clone (directory that contains the `audiox/` package), e.g. `export AUDIOX_SRC=~/AudioX`.
+   The second step is required because **descript-audio-codec** pulls **descript-audiotools**, which requests an old **protobuf**, while **vLLM 0.18+** needs `protobuf>=5.29.6`.
+
+3. **Diffusion attention backend** — `end2end.py` defaults to `DIFFUSION_ATTENTION_BACKEND=TORCH_SDPA` if unset, so a plain `python end2end.py …` works on GPUs where **fa3-fwd** / Flash reports errors such as *“This flash attention build does not support FP16”*. To force Flash when your stack supports it:
+
+   ```bash
+   export DIFFUSION_ATTENTION_BACKEND=FLASH_ATTN
+   ```
+
+4. **`ffmpeg`** on your **PATH** if you use `run --config` with video tasks (`v2*`, `tv2*`) or Pexels sample download (see `end2end.py`). Text-only `infer --task t2a` does not need ffmpeg.
 
 ## Quick start
 
 From the vLLM-Omni repo root (or anywhere), with `PYTHONPATH` pointing at the repo if you are not using an editable install:
 
 ```bash
-export AUDIOX_SRC=~/AudioX
 cd examples/offline_inference/audiox
 
 # One command: HF weights + assets (if missing) + all six tasks
@@ -31,7 +39,6 @@ cd examples/offline_inference/audiox
 Equivalent without the shell helper:
 
 ```bash
-export AUDIOX_SRC=~/AudioX
 python end2end.py run --config configs/animal.json
 ```
 
@@ -82,13 +89,12 @@ Paths in the config are relative to this directory unless absolute.
 
 | Variable | Effect |
 |----------|--------|
-| `AUDIOX_SRC` | AudioX git clone root (required). |
+| `DIFFUSION_ATTENTION_BACKEND` | `FLASH_ATTN`, `TORCH_SDPA`, `SAGE_ATTN`, etc. Unset in `end2end.py` defaults to `TORCH_SDPA`. |
 | `AUDIOX_CONFIG` | Path to JSON config (shell default: `configs/<AUDIOX_CLIP>.json`). |
 | `AUDIOX_CLIP` | `animal` or `human`; selects default config when `AUDIOX_CONFIG` is unset. |
 | `AUDIOX_MODEL` | Weight directory; if set, HF download is skipped. |
 | `AUDIOX_MODEL_VARIANT` | When `AUDIOX_MODEL` is unset, sets `hf_model` and default weight dir (`audiox_weights` or `audiox_weights_<variant>`). |
 | `AUDIOX_VIDEO` | Override video path for `v2*` / `tv2*` tasks. |
-| `AUDIOX_ASSETS_DIR` | Not read by `end2end.py`; use a custom config `assets.local_dir` or `AUDIOX_VIDEO`. |
 | `AUDIOX_TASKS` | Comma/space-separated subset of `t2a t2m v2a v2m tv2a tv2m`. |
 | `AUDIOX_TASKS_FILE` | Same tasks, one per line (`#` comments allowed). |
 | `AUDIOX_STEPS` | `num_inference_steps` override. |
@@ -115,9 +121,11 @@ audiox_task_outputs/<model_slug>/<animal|human>/{t2a,t2m,v2a,v2m,tv2a,tv2m}.wav
 
 ## Troubleshooting
 
-- **`audiox` import errors**: fix `AUDIOX_SRC` and reinstall the upstream repo with `pip install -e .`.
+- **Import errors** (`k_diffusion`, `dac`, `einops_exts`, …): install `.[audiox]` and `requirements/audiox-protobuf.txt` as above.
+- **protobuf / vLLM errors** after installing AudioX deps: run `pip install -r requirements/audiox-protobuf.txt` again.
+- **Flash attention / FP16 / dummy run failed**: use default `TORCH_SDPA` (already the default in `end2end.py`) or fix your Flash / fa3-fwd build for your GPU.
 - **Missing `transformer/config.json`**: re-run `end2end.py run` with downloads enabled, or add `transformer/config.json` containing `{}` under the weight bundle.
-- **`tv2a` / `tv2m`**: require a **non-empty** prompt (provided by the clip bundle in `run` mode). **`v2*` / `tv2*`**: require a video file (downloaded assets or `AUDIOX_VIDEO`).
+- **`tv2a` / `tv2m`**: require a **non-empty** prompt. **`v2*` / `tv2*`**: require **`--video-path`** (or a config that supplies a video file).
 - **VRAM**: shorten `seconds_total`, reduce steps, shorter video clips, or `enable_cpu_offload: true` in config / `--enable-cpu-offload` for `infer`.
 
 ## License

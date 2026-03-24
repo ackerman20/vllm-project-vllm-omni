@@ -3,6 +3,11 @@
 #
 # Prerequisites:
 #   - vLLM-Omni with diffusion (AudioX code is vendored under vllm_omni)
+#   - pip install -r requirements/audiox.txt && pip install -r requirements/audiox-protobuf.txt
+#   - ffmpeg (system) for video tasks / Pexels asset download in run --config
+#
+# Diffusion attention: defaults to TORCH_SDPA inside end2end.py if DIFFUSION_ATTENTION_BACKEND is unset
+# (fa3-fwd / Flash may error on FP16 on some GPUs). Override: export DIFFUSION_ATTENTION_BACKEND=FLASH_ATTN
 #
 # Usage:
 #   ./run_audiox_sample_task.sh

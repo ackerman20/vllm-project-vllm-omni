@@ -1,5 +1,7 @@
 from functools import reduce
 
+import regex as re
+
 from einops import rearrange, repeat
 from einops.layers.torch import Rearrange
 import torch
@@ -213,11 +215,16 @@ class LayerNorm(nn.Module):
         return out
 
 
-# Suffix remap for AutoWeightsLoader streams (legacy ``*.gamma`` / ``*.beta`` tensor names).
+# Remap legacy AudioXAudioLayerNorm exports (``*_norm.gamma`` / ``*_norm.beta``) to vLLM
+# ``LayerNorm`` parameters (``_ln.weight`` / ``_ln.bias``). Do not remap bare ``.beta`` — DAC
+# :class:`SnakeBeta` also uses ``alpha`` / ``beta`` parameter names under ``pretransform`` paths.
+_AUDIOX_NORM_GAMMA = re.compile(r"(.*_norm)\.gamma$")
+_AUDIOX_NORM_BETA = re.compile(r"(.*_norm)\.beta$")
+
 AUDIOX_LAYERNORM_WEIGHTS_MAPPER = WeightsMapper(
-    orig_to_new_suffix={
-        ".gamma": "._ln.weight",
-        ".beta": "._ln.bias",
+    orig_to_new_regex={
+        _AUDIOX_NORM_GAMMA: r"\1._ln.weight",
+        _AUDIOX_NORM_BETA: r"\1._ln.bias",
     }
 )
 

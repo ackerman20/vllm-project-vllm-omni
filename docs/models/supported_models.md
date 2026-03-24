@@ -58,6 +58,7 @@ th {
 | `HunyuanVideo15ImageToVideoPipeline` | HunyuanVideo-1.5-I2V | `hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_i2v`, `hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-720p_i2v` |
 |`VoxtralTTSForConditionalGeneration` | Voxtral TTS | `mistralai/Voxtral-4B-TTS-2603` |
 
+**AudioX (`AudioXPipeline`)** — install optional Python packages with `pip install -e ".[audiox]"` and `pip install -r requirements/audiox-protobuf.txt` from the vLLM-Omni repo (see `requirements/audiox.txt`). The example under `examples/offline_inference/audiox/` defaults diffusion attention to **TORCH_SDPA** when unset so end-to-end runs succeed on GPUs where Flash / **fa3-fwd** rejects FP16.
 
 ## List of Supported Models for NPU
 

@@ -14,21 +14,19 @@ The example is driven by **`end2end.py`**: it can download weights from Hugging 
 
 ## Prerequisites
 
-1. **vLLM-Omni** with diffusion enabled.
-2. **Upstream AudioX** as an editable install (the repo must expose the `audiox` package). A typical layout is **`~/AudioX`**:
+1. **vLLM-Omni** with diffusion enabled (and **vLLM** installed separately as usual).
+2. **AudioX-related PyPI packages** (not part of core vLLM-Omni requirements):
 
     ```bash
-    git clone https://github.com/ZeyueT/AudioX ~/AudioX
-    cd ~/AudioX && pip install -e .
+    pip install -e ".[audiox]"
+    pip install -r requirements/audiox-protobuf.txt
     ```
 
-    Install extras AudioX needs for decoding (for example `decord`, `torchaudio`) when you use video-conditioned tasks.
+    The second line restores a **vLLM-compatible protobuf** after **descript-audio-codec** installs (see `requirements/audiox.txt` in the repo).
 
-3. **`AUDIOX_SRC`**: set this to the **root of that clone** (the directory that contains the `audiox/` folder):
-
-    ```bash
-    export AUDIOX_SRC=~/AudioX
-    ```
+3. Inference code lives under **`vllm_omni.diffusion.models.audiox`** — no separate **`AudioX` git clone** or **`AUDIOX_SRC`** is required for `end2end.py`.
+4. **`end2end.py`** defaults **`DIFFUSION_ATTENTION_BACKEND=TORCH_SDPA`** when unset, so the example runs on setups where **Flash / fa3-fwd** fails (e.g. FP16 on some GPUs). Override with **`export DIFFUSION_ATTENTION_BACKEND=FLASH_ATTN`** if your Flash stack works.
+5. Install **`ffmpeg`** for video-conditioned tasks and for Pexels sample download in `run --config` mode.
 
 ## Config-driven run
 
@@ -37,7 +35,6 @@ From `examples/offline_inference/audiox/`:
 `run_audiox_sample_task.sh` sets `PYTHONPATH` to the vLLM-Omni repo root and runs `end2end.py run` with `configs/<AUDIOX_CLIP>.json` (default clip: `animal`). If you invoke `python end2end.py` directly, point `PYTHONPATH` at the repo root when you do not have an editable install.
 
 ```bash
-export AUDIOX_SRC=~/AudioX
 ./run_audiox_sample_task.sh
 # or
 python end2end.py run --config configs/animal.json
@@ -97,7 +94,9 @@ VRAM depends on audio length, video conditioning, and step count. Prefer **short
 
 ## Troubleshooting
 
-- **Import errors for `audiox`**: fix `AUDIOX_SRC` and reinstall the upstream repo with `pip install -e .`.
+- **Import errors** (`k_diffusion`, `dac`, `einops_exts`, …): install **`.[audiox]`** and **`requirements/audiox-protobuf.txt`** (see Prerequisites).
+- **vLLM / protobuf errors** after AudioX deps: run **`pip install -r requirements/audiox-protobuf.txt`** again.
+- **Dummy run / Flash / FP16 errors**: rely on the default **`TORCH_SDPA`** in `end2end.py`, or fix your Flash / **fa3-fwd** build for your GPU.
 - **Missing `transformer/config.json`**: re-run `end2end.py run --config …` with downloads enabled, or add `transformer/config.json` containing `{}`.
 - **`tv2a` / `tv2m`**: require a **non-empty** `--prompt`. **`v2a` / `v2m` / `tv2a` / `tv2m`**: require **`--video-path`** (or a config that supplies a video file).
 

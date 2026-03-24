@@ -6,6 +6,11 @@ End-to-end AudioX offline example: Hugging Face weight download, sample video as
 Weights are fetched from **Hugging Face** (same repos as ``HKUSTAudio/AudioX*``). Inference code is
 inlined under ``vllm_omni.diffusion.models.audiox`` (no separate AudioX clone).
 
+Install extra Python deps from the repo root: ``pip install -e ".[audiox]"`` then
+``pip install -r requirements/audiox-protobuf.txt`` (see ``README.md``).
+Unless ``DIFFUSION_ATTENTION_BACKEND`` is set, this script defaults it to ``TORCH_SDPA`` so
+``infer`` / ``run`` work when Flash / fa3-fwd rejects FP16 on the current GPU.
+
 Typical flow::
 
     cd examples/offline_inference/audiox
@@ -500,7 +505,14 @@ def _build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _default_diffusion_attention_backend() -> None:
+    """Avoid AudioX dummy-run failures when default FLASH_ATTN uses fa3-fwd without FP16 on this GPU."""
+    if not os.environ.get("DIFFUSION_ATTENTION_BACKEND", "").strip():
+        os.environ["DIFFUSION_ATTENTION_BACKEND"] = "TORCH_SDPA"
+
+
 def main() -> None:
+    _default_diffusion_attention_backend()
     parser = _build_parser()
     args = parser.parse_args()
     args.func(args)

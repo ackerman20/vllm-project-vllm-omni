@@ -6,7 +6,6 @@ from torchaudio import transforms as T
 
 from .utils import prepare_audio
 from .sampling import sample, sample_k, sample_rf
-from ..data.utils import PadCrop
 
 torch.backends.cudnn.benchmark = False
 torch.backends.cudnn.deterministic = True
