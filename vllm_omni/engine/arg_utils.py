@@ -18,6 +18,7 @@ def _register_omni_hf_configs() -> None:
         from transformers import AutoConfig
 
         from vllm_omni.model_executor.models.cosyvoice3.config import CosyVoice3Config
+        from vllm_omni.model_executor.models.indextts2.index_tts_config import IndexTTS2Config
         from vllm_omni.model_executor.models.qwen3_tts.configuration_qwen3_tts import (
             Qwen3TTSConfig,
         )
@@ -32,6 +33,7 @@ def _register_omni_hf_configs() -> None:
         ("qwen3_tts", Qwen3TTSConfig),
         ("cosyvoice3", CosyVoice3Config),
         ("mistral", VoxtralTTSConfig),
+        ("indextts2", IndexTTS2Config),
     ]:
         try:
             AutoConfig.register(model_type, config_cls)
@@ -46,6 +48,8 @@ def register_omni_models_to_vllm():
     from vllm_omni.model_executor.models.registry import _OMNI_MODELS
 
     _register_omni_hf_configs()
+
+    import vllm_omni.tokenizers  # noqa: F401 - registers custom tokenizers and renderers
 
     supported_archs = ModelRegistry.get_supported_archs()
     for arch, (mod_folder, mod_relname, cls_name) in _OMNI_MODELS.items():
