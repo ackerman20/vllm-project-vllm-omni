@@ -1,3 +1,4 @@
+import json
 import os
 from functools import lru_cache
 
@@ -5,6 +6,28 @@ from vllm.logger import init_logger
 from vllm.transformers_utils.config import get_hf_file_to_dict
 
 logger = init_logger(__name__)
+
+
+def get_hf_file_to_dict_local_first(
+    file_name: str,
+    model_name: str,
+    revision: str | None = None,
+) -> dict | None:
+    """Load an HF-style JSON config from a local model dir or Hub repo.
+
+    ``vllm.transformers_utils.config.get_hf_file_to_dict`` works well for
+    remote repo ids, but some versions reject absolute local paths during Hub
+    repo validation. Prefer direct JSON loading for local directories and fall
+    back to vLLM's helper for remote models.
+    """
+    if os.path.isdir(model_name):
+        config_path = os.path.join(model_name, *file_name.split("/"))
+        if not os.path.exists(config_path):
+            return None
+        with open(config_path, encoding="utf-8-sig") as f:
+            return json.load(f)
+
+    return get_hf_file_to_dict(file_name, model_name, revision=revision)
 
 
 def load_diffusers_config(model_name) -> dict:
@@ -17,7 +40,7 @@ def load_diffusers_config(model_name) -> dict:
 def _looks_like_bagel(model_name: str) -> bool:
     """Best-effort detection for Bagel (non-diffusers) diffusion models."""
     try:
-        cfg = get_hf_file_to_dict("config.json", model_name)
+        cfg = get_hf_file_to_dict_local_first("config.json", model_name)
         model_type = cfg.get("model_type")
         if model_type == "bagel":
             return True
@@ -53,7 +76,7 @@ def is_diffusion_model(model_name: str) -> bool:
 
     # Strategy 2: Check using vllm's utility (works for both local and remote models)
     try:
-        config_dict = get_hf_file_to_dict("model_index.json", model_name)
+        config_dict = get_hf_file_to_dict_local_first("model_index.json", model_name)
         if config_dict is not None and config_dict.get("_class_name") and config_dict.get("_diffusers_version"):
             logger.debug("Detected diffusion model via model_index.json")
             return True

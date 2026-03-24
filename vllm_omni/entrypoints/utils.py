@@ -6,10 +6,11 @@ from pathlib import Path
 from typing import Any, get_args, get_origin
 
 from vllm.logger import init_logger
-from vllm.transformers_utils.config import get_config, get_hf_file_to_dict
+from vllm.transformers_utils.config import get_config
 from vllm.transformers_utils.repo_utils import file_or_path_exists
 
 from vllm_omni.config.yaml_util import create_config, load_yaml_config, merge_configs
+from vllm_omni.diffusion.utils.hf_utils import get_hf_file_to_dict_local_first
 from vllm_omni.entrypoints.stage_utils import _to_dict
 from vllm_omni.platforms import current_omni_platform
 
@@ -61,7 +62,7 @@ def _try_get_class_name_from_diffusers_config(model: str) -> str | None:
     Returns:
         Model type string if found, None otherwise
     """
-    model_index = get_hf_file_to_dict("model_index.json", model, revision=None)
+    model_index = get_hf_file_to_dict_local_first("model_index.json", model, revision=None)
     if model_index and isinstance(model_index, dict) and "_class_name" in model_index:
         logger.debug(f"Found model_type '{model_index['_class_name']}' in model_index.json")
         return model_index["_class_name"]
@@ -203,7 +204,7 @@ def resolve_model_config_path(model: str) -> str:
             # Try to read config.json manually for custom models like Bagel that fail get_config
             # but have a valid config.json with model_type
             try:
-                config_dict = get_hf_file_to_dict("config.json", model, revision=None)
+                config_dict = get_hf_file_to_dict_local_first("config.json", model, revision=None)
                 if config_dict and "model_type" in config_dict:
                     model_type = config_dict["model_type"]
                 else:

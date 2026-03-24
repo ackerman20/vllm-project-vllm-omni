@@ -16,11 +16,11 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from vllm.logger import init_logger
-from vllm.transformers_utils.config import get_hf_file_to_dict
 
 from vllm_omni.diffusion.data import OmniDiffusionConfig, TransformerConfig
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
 from vllm_omni.diffusion.request import OmniDiffusionRequest
+from vllm_omni.diffusion.utils.hf_utils import get_hf_file_to_dict_local_first
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniPromptType
 from vllm_omni.lora.request import LoRARequest
 from vllm_omni.outputs import OmniRequestOutput
@@ -101,22 +101,45 @@ class AsyncOmniDiffusion:
         # Diffusers-style models expose `model_index.json` with `_class_name`.
         # Non-diffusers models (e.g. Bagel, NextStep) only have `config.json`,
         # so we fall back to reading that and mapping model_type manually.
+        top_level_cfg = get_hf_file_to_dict_local_first("config.json", od_config.model)
+        if isinstance(top_level_cfg, dict):
+            od_config.model_config = dict(top_level_cfg)
+
         try:
-            config_dict = get_hf_file_to_dict("model_index.json", od_config.model)
+            config_dict = get_hf_file_to_dict_local_first("model_index.json", od_config.model)
             if config_dict is not None:
+                # model_index.json may carry pipeline-specific metadata beyond
+                # _class_name, such as DreamID-Omni's fusion checkpoint path.
+                if isinstance(config_dict, dict):
+                    od_config.model_config.update(config_dict)
                 if od_config.model_class_name is None:
                     od_config.model_class_name = config_dict.get("_class_name", None)
                 od_config.update_multimodal_support()
 
-                tf_config_dict = get_hf_file_to_dict("transformer/config.json", od_config.model)
-                od_config.tf_model_config = TransformerConfig.from_dict(tf_config_dict)
+                tf_config_dict = get_hf_file_to_dict_local_first("transformer/config.json", od_config.model)
+                if isinstance(tf_config_dict, dict):
+                    od_config.tf_model_config = TransformerConfig.from_dict(tf_config_dict)
+                elif isinstance(top_level_cfg, dict):
+                    logger.info(
+                        "transformer/config.json not found for model %s; falling back to top-level config.json",
+                        od_config.model,
+                    )
+                    od_config.tf_model_config = TransformerConfig.from_dict(top_level_cfg)
+                else:
+                    logger.info(
+                        "No transformer/config.json or top-level config.json found for model %s; using empty "
+                        "TransformerConfig",
+                        od_config.model,
+                    )
+                    od_config.tf_model_config = TransformerConfig()
             else:
                 raise FileNotFoundError("model_index.json not found")
         except (AttributeError, OSError, ValueError, FileNotFoundError):
-            cfg = get_hf_file_to_dict("config.json", od_config.model)
+            cfg = top_level_cfg
             if cfg is None:
                 raise ValueError(f"Could not find config.json or model_index.json for model {od_config.model}")
 
+            od_config.model_config = dict(cfg)
             od_config.tf_model_config = TransformerConfig.from_dict(cfg)
             model_type = cfg.get("model_type")
             architectures = cfg.get("architectures") or []
