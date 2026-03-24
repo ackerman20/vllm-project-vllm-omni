@@ -225,6 +225,10 @@ class _DiffusionServingModels:
     def __getattr__(self, name):
         return self._Unsupported(name)
 
+    @property
+    def base_model_paths(self) -> list[BaseModelPath]:
+        return self._base_model_paths
+
     async def show_available_models(self) -> ModelList:
         return ModelList(
             data=[
