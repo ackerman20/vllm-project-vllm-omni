@@ -532,9 +532,9 @@ class StageConfigFactory:
         # Fallback: read config.json directly for custom model types that
         # are not registered with transformers (e.g. qwen3_tts).
         try:
-            from vllm.transformers_utils.config import get_hf_file_to_dict
+            from vllm_omni.diffusion.utils.hf_utils import get_hf_file_to_dict_local_first
 
-            config_dict = get_hf_file_to_dict("config.json", model, revision=None)
+            config_dict = get_hf_file_to_dict_local_first("config.json", model, revision=None)
             if config_dict and "model_type" in config_dict:
                 return config_dict["model_type"], None
         except Exception as e:

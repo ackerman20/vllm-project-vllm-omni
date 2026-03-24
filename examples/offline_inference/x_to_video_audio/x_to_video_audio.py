@@ -75,6 +75,31 @@ def load_image_and_audio(image_paths, audio_paths):
     return image, audio
 
 
+def extract_video_audio_from_output(output):
+    """Extract generated video/audio from OmniRequestOutput."""
+    request_output = getattr(output, "request_output", None)
+    if request_output is None:
+        request_output = output
+
+    images = getattr(request_output, "images", None) or []
+    multimodal_output = getattr(request_output, "multimodal_output", None) or {}
+    audio = multimodal_output.get("audio")
+
+    if images:
+        first_item = images[0]
+        if isinstance(first_item, tuple) and len(first_item) == 2:
+            return first_item
+        if isinstance(first_item, dict):
+            video = first_item.get("frames") or first_item.get("video")
+            audio = first_item.get("audio", audio)
+            if video is not None and audio is not None:
+                return video, audio
+        if audio is not None:
+            return first_item, audio
+
+    raise ValueError("Failed to extract generated video/audio from OmniRequestOutput.")
+
+
 def main() -> None:
     args = parse_args()
     if args.prompt is None and args.prompt_file is None:
@@ -131,9 +156,7 @@ def main() -> None:
 
     if not outputs:
         raise RuntimeError("No output returned from DreamID-Omni.")
-    output = outputs[0].request_output
-    generated_video = output[0].images[0][0]
-    generated_audio = output[0].images[0][1]
+    generated_video, generated_audio = extract_video_audio_from_output(outputs[0])
     try:
         from dreamid_omni.utils.io_utils import save_video
     except Exception as e:
