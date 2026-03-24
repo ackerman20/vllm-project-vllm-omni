@@ -10,14 +10,7 @@ from einops.layers.torch import Rearrange
 
 from .mm_embeddings import apply_rope
 from .mm_blocks import MLP, ChannelLastConv1d, ConvMLP
-try:
-    from flash_attn import flash_attn_func, flash_attn_kvpacked_func
-    print('flash_attn installed, using Flash Attention')
-except ImportError as e:
-    print(e)
-    print('flash_attn not installed, disabling Flash Attention')
-    flash_attn_kvpacked_func = None
-    flash_attn_func = None
+
 
 def modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor):
     return x * (1 + scale) + shift
@@ -39,22 +32,11 @@ def attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
     # training will crash without these contiguous calls and the CUDNN limitation
     # I believe this is related to https://github.com/pytorch/pytorch/issues/133974
     # unresolved at the time of writing
-    fa_dtype_in = q.dtype
-
     q = q.contiguous()
     k = k.contiguous()
     v = v.contiguous()
     out = F.scaled_dot_product_attention(q, k, v)
     out = rearrange(out, 'b h n d -> b n (h d)').contiguous()
-    return out
-    q, k, v = map(lambda t: rearrange(t, 'b h n d -> b n h d').to(torch.bfloat16), (q, k, v))
-    # print(f"q dtype: {q.dtype}")
-    # print(f"k dtype: {k.dtype}")
-    # print(f"v dtype: {v.dtype}")
-    # breakpoint()
-    out = flash_attn_func(q, k, v)
-    out = rearrange(out.to(fa_dtype_in), 'b n h d -> b n (h d)')
-    # out = rearrange(out.to(fa_dtype_in), 'b h n d -> b n (h d)').contiguous()
     return out
 
 

@@ -37,9 +37,7 @@ def generate_diffusion_uncond(
     # Seed
     # The user can explicitly set the seed to deterministically generate the same output. Otherwise, use a random seed.
     seed = seed if seed != -1 else np.random.randint(0, 2**32 - 1, dtype=np.uint32)
-    seed = 777
-    print(seed)
-    torch.manual_seed(seed)
+    torch.manual_seed(int(seed))
     # Define the initial noise immediately after setting the seed
     noise = torch.randn([batch_size, model.io_channels, sample_size], device=device)
 
@@ -143,9 +141,7 @@ def generate_diffusion_cond(
     # Seed
     # The user can explicitly set the seed to deterministically generate the same output. Otherwise, use a random seed.
     seed = seed if seed != -1 else np.random.randint(0, 2**32 - 1, dtype=np.uint32)
-    # seed = 777
-    print(seed)
-    torch.manual_seed(seed)
+    torch.manual_seed(int(seed))
     # Define the initial noise immediately after setting the seed
     noise = torch.randn([batch_size, model.io_channels, sample_size], device=device)
 
