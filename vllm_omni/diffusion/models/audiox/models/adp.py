@@ -3,7 +3,7 @@
 
 import math
 from inspect import isfunction
-from math import ceil, floor, log, pi, log2
+from math import ceil, floor, pi, log2
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TypeVar, Union
 from packaging import version
 
@@ -20,17 +20,6 @@ from dac.nn.layers import Snake1d
 """
 Utils
 """
-
-
-class ConditionedSequential(nn.Module):
-    def __init__(self, *modules):
-        super().__init__()
-        self.module_list = nn.ModuleList(*modules)
-
-    def forward(self, x: Tensor, mapping: Optional[Tensor] = None):
-        for module in self.module_list:
-            x = module(x, mapping)
-        return x
 
 T = TypeVar("T")
 
@@ -72,26 +61,11 @@ import typing as tp
 
 def get_extra_padding_for_conv1d(x: torch.Tensor, kernel_size: int, stride: int,
                                  padding_total: int = 0) -> int:
-    """See `pad_for_conv1d`."""
+    """Compute trailing pad length so the last conv window is full."""
     length = x.shape[-1]
     n_frames = (length - kernel_size + padding_total) / stride + 1
     ideal_length = (math.ceil(n_frames) - 1) * stride + (kernel_size - padding_total)
     return ideal_length - length
-
-
-def pad_for_conv1d(x: torch.Tensor, kernel_size: int, stride: int, padding_total: int = 0):
-    """Pad for a convolution to make sure that the last window is full.
-    Extra padding is added at the end. This is required to ensure that we can rebuild
-    an output of the same length, as otherwise, even with padding, some time steps
-    might get removed.
-    For instance, with total padding = 4, kernel size = 4, stride = 2:
-        0 0 1 2 3 4 5 0 0   # (0s are padding)
-        1   2   3           # (output frames of a convolution, last 0 is never used)
-        0 0 1 2 3 4 5 0     # (output of tr. conv., but pos. 5 is going to get removed as padding)
-            1 2 3 4         # once you removed padding, we are missing one time step !
-    """
-    extra_padding = get_extra_padding_for_conv1d(x, kernel_size, stride, padding_total)
-    return F.pad(x, (0, extra_padding))
 
 
 def pad1d(x: torch.Tensor, paddings: tp.Tuple[int, int], mode: str = 'constant', value: float = 0.):
@@ -135,15 +109,14 @@ class Conv1d(nn.Conv1d):
         padding_total = kernel_size - stride
         extra_padding = get_extra_padding_for_conv1d(x, kernel_size, stride, padding_total)
         if causal:
-            # Left padding for causal
             x = pad1d(x, (padding_total, extra_padding))
         else:
-            # Asymmetric padding required for odd strides
             padding_right = padding_total // 2
             padding_left = padding_total - padding_right
             x = pad1d(x, (padding_left, padding_right + extra_padding))
         return super().forward(x)
-        
+
+
 class ConvTranspose1d(nn.ConvTranspose1d):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -155,10 +128,6 @@ class ConvTranspose1d(nn.ConvTranspose1d):
 
         y = super().forward(x)
 
-        # We will only trim fixed padding. Extra padding from `pad_for_conv1d` would be
-        # removed at the very end, when keeping only the right length for the output,
-        # as removing it here would require also passing the length at the matching layer
-        # in the encoder.
         if causal:
             padding_right = ceil(padding_total)
             padding_left = padding_total - padding_right
@@ -399,13 +368,6 @@ class Unpatcher(nn.Module):
 """
 Attention Components
 """
-def FeedForward(features: int, multiplier: int) -> nn.Module:
-    mid_features = features * multiplier
-    return nn.Sequential(
-        nn.Linear(in_features=features, out_features=mid_features),
-        nn.GELU(),
-        nn.Linear(in_features=mid_features, out_features=features),
-    )
 
 def add_mask(sim: Tensor, mask: Tensor) -> Tensor:
     b, ndim = sim.shape[0], mask.ndim
@@ -650,19 +612,6 @@ class Transformer1d(nn.Module):
 """
 Time Embeddings
 """
-
-
-class SinusoidalEmbedding(nn.Module):
-    def __init__(self, dim: int):
-        super().__init__()
-        self.dim = dim
-
-    def forward(self, x: Tensor) -> Tensor:
-        device, half_dim = x.device, self.dim // 2
-        emb = torch.tensor(log(10000) / (half_dim - 1), device=device)
-        emb = torch.exp(torch.arange(half_dim, device=device) * -emb)
-        emb = rearrange(x, "i -> i 1") * rearrange(emb, "j -> 1 j")
-        return torch.cat((emb.sin(), emb.cos()), dim=-1)
 
 
 class LearnedPositionalEmbedding(nn.Module):
