@@ -35,6 +35,7 @@ from vllm.v1.worker.gpu_model_runner import (
 from vllm.v1.worker.ubatch_utils import maybe_create_ubatch_slices
 from vllm.v1.worker.utils import is_residual_scattered_for_sp
 
+from vllm_omni.data_entry_keys import flatten_payload
 from vllm_omni.distributed.omni_connectors.kv_transfer_manager import OmniKVTransferManager
 from vllm_omni.outputs import OmniModelRunnerOutput
 from vllm_omni.worker.gpu_model_runner import OmniGPUModelRunner
@@ -564,6 +565,9 @@ class GPUARModelRunner(OmniGPUModelRunner):
         # redundant D2H transfers when gpu_resident_buffer_keys keeps them on GPU.
         mm_cpu: dict[str, object] = {}
         if isinstance(multimodal_outputs, dict) and multimodal_outputs:
+            # Flatten nested OmniPayload (e.g. hidden_states.layers.{0: T})
+            # to dotted top-level keys so the loop below can handle them.
+            multimodal_outputs = flatten_payload(multimodal_outputs)
             for k, v in multimodal_outputs.items():
                 try:
                     if isinstance(v, torch.Tensor) and v.shape[0] == hidden_states_cpu.shape[0]:
@@ -616,7 +620,9 @@ class GPUARModelRunner(OmniGPUModelRunner):
                     else:
                         mm_payload[k] = v
                 payload.update(mm_payload)
-            pooler_output.append(payload)
+            # Flatten nested dicts to dotted keys so pooling_output
+            # stays dict[str, torch.Tensor] for msgspec serialization.
+            pooler_output.append(flatten_payload(payload))
         with record_function_or_nullcontext("gpu_model_runner: ModelRunnerOutput"):
             if self.routed_experts_initialized:
                 capturer = RoutedExpertsCapturer.get_instance()

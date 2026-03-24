@@ -27,14 +27,16 @@ def talker2code2wav(
     code2wav_inputs: list[OmniTokensPrompt] = []
     for talker_output in talker_outputs:
         output = talker_output.outputs[0]
+        mm = output.multimodal_output
+        mm_codes = mm.get("codes", {})
         # audio_codes shape: [num_frames, Q] where Q=num_quantizers (16)
-        audio_codes = output.multimodal_output["audio_codes"].to(torch.long)
+        audio_codes = mm_codes["audio"].to(torch.long)
         # Filter invalid frames: zero-padded (EOS) and frames containing
         # out-of-range values (e.g. stop_token_id=2150 exceeds codebook_size=2048).
         _CODEBOOK_SIZE = 2048
         valid_mask = audio_codes.any(dim=1) & (audio_codes.max(dim=1).values < _CODEBOOK_SIZE)
         audio_codes = audio_codes[valid_mask]
-        ref_code = output.multimodal_output.get("ref_code")
+        ref_code = mm_codes.get("ref")
         if isinstance(ref_code, list):
             ref_code = ref_code[0] if ref_code else None
         if isinstance(ref_code, torch.Tensor) and ref_code.numel() > 0:
@@ -45,7 +47,7 @@ def talker2code2wav(
             ref_code_len = 0
         # Code2Wav expects codebook-major flat: [Q*num_frames]
         codec_codes = audio_codes.transpose(0, 1).cpu().reshape(-1).tolist()
-        additional_information = {"left_context_size": [ref_code_len]} if ref_code_len > 0 else None
+        additional_information = {"meta": {"left_context_size": [ref_code_len]}} if ref_code_len > 0 else None
         code2wav_inputs.append(
             OmniTokensPrompt(
                 prompt_token_ids=codec_codes,
@@ -58,7 +60,7 @@ def talker2code2wav(
 
 
 def _extract_last_frame(pooling_output: dict[str, Any]) -> torch.Tensor | None:
-    audio_codes = pooling_output.get("audio_codes")
+    audio_codes = pooling_output.get("codes", {}).get("audio")
     if not isinstance(audio_codes, torch.Tensor) or audio_codes.numel() == 0:
         return None
     if audio_codes.ndim == 2:
@@ -89,7 +91,7 @@ def talker2code2wav_async_chunk(
         if frame is not None:
             codec_codes = frame.cpu().tolist()
             transfer_manager.code_prompt_token_ids[request_id].append(codec_codes)
-        ref_code = pooling_output.get("ref_code")
+        ref_code = pooling_output.get("codes", {}).get("ref")
         if isinstance(ref_code, torch.Tensor) and ref_code.numel() > 0 and request_payload.get(request_id) is None:
             request_payload[request_id] = ref_code.to(torch.long).cpu().contiguous()
     elif not finished:
@@ -148,8 +150,8 @@ def talker2code2wav_async_chunk(
     if length <= 0:
         if finished:
             return {
-                "code_predictor_codes": [],
-                "finished": True,
+                "codes": {"audio": []},
+                "meta": {"finished": True},
             }
         return None
 
@@ -195,7 +197,6 @@ def talker2code2wav_async_chunk(
     code_predictor_codes = [window_frames[f][q] for q in range(num_quantizers) for f in range(num_frames)]
 
     return {
-        "code_predictor_codes": code_predictor_codes,
-        "left_context_size": left_context_size,
-        "finished": finished,
+        "codes": {"audio": code_predictor_codes},
+        "meta": {"left_context_size": left_context_size, "finished": finished},
     }

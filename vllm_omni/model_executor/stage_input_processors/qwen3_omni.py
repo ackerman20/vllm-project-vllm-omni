@@ -9,19 +9,21 @@ import torch
 from vllm.inputs import TextPrompt
 from vllm.platforms import current_platform
 
+from vllm_omni.data_entry_keys import OmniPayload
 from vllm_omni.engine import OmniEngineCoreRequest
 from vllm_omni.inputs.data import OmniTokensPrompt
 
 
-def _compute_talker_prompt_ids_length(info, device: torch.device | str = "cuda") -> int:
+def _compute_talker_prompt_ids_length(info: OmniPayload, device: torch.device | str = "cuda") -> int:
     im_start_token_id = 151644
     system_token_id = 8948
     user_token_id = 872
     assistant_token_id = 77091
 
-    thinker_sequences = torch.tensor(info["thinker_sequences"], dtype=torch.long, device=device).unsqueeze(0)  # [1, T]
+    ids = info.get("ids", {})
+    thinker_sequences = torch.tensor(ids["all"], dtype=torch.long, device=device).unsqueeze(0)  # [1, T]
 
-    input_ids = torch.tensor(info["thinker_input_ids"], dtype=torch.long, device=device).unsqueeze(0)  # [1, T]
+    input_ids = torch.tensor(ids["prompt"], dtype=torch.long, device=device).unsqueeze(0)  # [1, T]
 
     im_start_indexes = torch.cat(
         [
@@ -98,38 +100,47 @@ def thinker2talker_async_chunk(
 
     request_id = request.external_req_id
     chunk_id = transfer_manager.put_req_chunk[request_id]
+    thinker_hs = pooling_output.get("hidden_states", {})
+    thinker_layers = thinker_hs.get("layers", {})
+    thinker_embed = pooling_output.get("embed", {})
+
     if chunk_id == 0:
         all_token_ids = request.all_token_ids  # prefill + decode
         prompt_token_ids = request.prompt_token_ids
         # Convert ConstantList to regular list for OmniSerializer serialization
         all_token_ids = _ensure_list(all_token_ids)
         prompt_token_ids = _ensure_list(prompt_token_ids)
-        talker_additional_info = {
-            "thinker_prefill_embeddings": pooling_output.get("0").detach().cpu(),
-            "thinker_hidden_states": pooling_output.get("24").detach().cpu(),
-            "thinker_sequences": all_token_ids,
-            "thinker_input_ids": prompt_token_ids,
-            # Provide thinker-side TTS token embeddings for talker projection
-            "tts_bos_embed": pooling_output.get("tts_bos_embed").detach().cpu(),
-            "tts_eos_embed": pooling_output.get("tts_eos_embed").detach().cpu(),
-            "tts_pad_embed": pooling_output.get("tts_pad_embed").detach().cpu(),
-            "finished": torch.tensor(is_finished, dtype=torch.bool),
+        payload: OmniPayload = {
+            "embed": {
+                "prefill": thinker_layers[0].detach().cpu(),
+                # Provide thinker-side TTS token embeddings for talker projection
+                "tts_bos": thinker_embed["tts_bos"].detach().cpu(),
+                "tts_eos": thinker_embed["tts_eos"].detach().cpu(),
+                "tts_pad": thinker_embed["tts_pad"].detach().cpu(),
+            },
+            "hidden_states": {"output": thinker_layers[24].detach().cpu()},
+            "ids": {"all": all_token_ids, "prompt": prompt_token_ids},
+            "meta": {"finished": torch.tensor(is_finished, dtype=torch.bool)},
         }
+        talker_additional_info = payload
         if transfer_manager.request_payload.get(request_id) is None:
             if not is_finished:
                 transfer_manager.request_payload[request_id] = talker_additional_info
                 return None
         else:
             save_payload = transfer_manager.request_payload.pop(request_id)
-            talker_additional_info["thinker_prefill_embeddings"] = torch.cat(
+            talker_additional_info["embed"]["prefill"] = torch.cat(
                 (
-                    save_payload.get("thinker_prefill_embeddings"),
-                    talker_additional_info.get("thinker_prefill_embeddings"),
+                    save_payload.get("embed", {}).get("prefill"),
+                    talker_additional_info.get("embed", {}).get("prefill"),
                 ),
                 dim=0,
             )
-            talker_additional_info["thinker_hidden_states"] = torch.cat(
-                (save_payload.get("thinker_hidden_states"), talker_additional_info.get("thinker_hidden_states")),
+            talker_additional_info["hidden_states"]["output"] = torch.cat(
+                (
+                    save_payload.get("hidden_states", {}).get("output"),
+                    talker_additional_info.get("hidden_states", {}).get("output"),
+                ),
                 dim=0,
             )
     else:
@@ -137,17 +148,17 @@ def thinker2talker_async_chunk(
         # Convert ConstantList to regular list for OmniSerializer serialization
         output_token_ids = _ensure_list(output_token_ids)
 
-        talker_additional_info = {
-            "finished": torch.tensor(is_finished, dtype=torch.bool),
+        talker_additional_info: OmniPayload = {
+            "meta": {"finished": torch.tensor(is_finished, dtype=torch.bool)},
         }
         if output_token_ids:
-            talker_additional_info["override_keys"] = ["thinker_decode_embeddings", "thinker_output_token_ids"]
-            talker_additional_info["thinker_decode_embeddings"] = pooling_output.get("0").detach().cpu()
-            talker_additional_info["thinker_output_token_ids"] = output_token_ids
+            talker_additional_info["meta"]["override_keys"] = [("embed", "decode"), ("ids", "output")]
+            talker_additional_info["embed"] = {"decode": thinker_layers[0].detach().cpu()}
+            talker_additional_info["ids"] = {"output": output_token_ids}
         else:
             # When prefilling a chunked thinker, thinker_hidden_states needs to be updated.
-            talker_additional_info["thinker_prefill_embeddings"] = pooling_output.get("0").detach().cpu()
-            talker_additional_info["thinker_hidden_states"] = pooling_output.get("24").detach().cpu()
+            talker_additional_info["embed"] = {"prefill": thinker_layers[0].detach().cpu()}
+            talker_additional_info["hidden_states"] = {"output": thinker_layers[24].detach().cpu()}
     return talker_additional_info
 
 
@@ -182,21 +193,29 @@ def thinker2talker(
     # Process each thinker output
     for thinker_output in thinker_outputs:
         output = thinker_output.outputs[0]
+        mm: OmniPayload = output.multimodal_output
+        mm_hs = mm.get("hidden_states", {})
+        mm_layers = mm_hs.get("layers", {})
+        mm_embed = mm.get("embed", {})
 
-        info = {
-            "thinker_prefill_embeddings": output.multimodal_output["0"].detach().to(device=device, dtype=torch.float),
-            "thinker_hidden_states": output.multimodal_output["24"].detach().to(device=device, dtype=torch.float),
-            "thinker_sequences": (
-                thinker_output.prompt_token_ids + output.token_ids
-            ),  # the thinker_sequences is the whole ids
-            "thinker_input_ids": thinker_output.prompt_token_ids,
-            # Provide thinker-side TTS token embeddings for talker projection
-            "tts_bos_embed": output.multimodal_output["tts_bos_embed"].detach().to(device=device, dtype=torch.float),
-            "tts_eos_embed": output.multimodal_output["tts_eos_embed"].detach().to(device=device, dtype=torch.float),
-            "tts_pad_embed": output.multimodal_output["tts_pad_embed"].detach().to(device=device, dtype=torch.float),
+        payload: OmniPayload = {
+            "embed": {
+                "prefill": mm_layers[0].detach().to(device=device, dtype=torch.float),
+                "tts_bos": mm_embed["tts_bos"].detach().to(device=device, dtype=torch.float),
+                "tts_eos": mm_embed["tts_eos"].detach().to(device=device, dtype=torch.float),
+                "tts_pad": mm_embed["tts_pad"].detach().to(device=device, dtype=torch.float),
+            },
+            "hidden_states": {
+                "output": mm_layers[24].detach().to(device=device, dtype=torch.float),
+            },
+            "ids": {
+                "all": thinker_output.prompt_token_ids + output.token_ids,
+                "prompt": thinker_output.prompt_token_ids,
+            },
         }
+        info = payload
 
-        prompt_len = _compute_talker_prompt_ids_length(info, device=device)
+        prompt_len = _compute_talker_prompt_ids_length(payload, device=device)
 
         talker_inputs.append(
             OmniTokensPrompt(
@@ -224,7 +243,9 @@ def talker2code2wav_async_chunk(
     """
     Pooling version.
     """
-    if "code_predictor_codes" not in pooling_output:
+    talker_codes = pooling_output.get("codes", {})
+    code_predictor_codes = talker_codes.get("audio")
+    if code_predictor_codes is None:
         return None
 
     connector = getattr(transfer_manager, "connector", None)
@@ -232,8 +253,6 @@ def talker2code2wav_async_chunk(
     cfg = raw_cfg.get("extra", raw_cfg) if isinstance(raw_cfg, dict) else {}
     chunk_size_config = int(cfg.get("codec_chunk_frames", 25))
     left_context_size_config = int(cfg.get("codec_left_context_frames", 25))
-
-    code_predictor_codes = pooling_output["code_predictor_codes"]
 
     if code_predictor_codes is None:
         return None
@@ -275,12 +294,10 @@ def talker2code2wav_async_chunk(
         .tolist()
     )
 
-    info = {
-        "code_predictor_codes": codes,
-        "left_context_size": left_context_size,
-        "finished": torch.tensor(is_finished, dtype=torch.bool),
+    return {
+        "codes": {"audio": codes},
+        "meta": {"left_context_size": left_context_size, "finished": torch.tensor(is_finished, dtype=torch.bool)},
     }
-    return info
 
 
 def talker2code2wav(
@@ -312,16 +329,11 @@ def talker2code2wav(
     for talker_output in talker_outputs:
         output = talker_output.outputs[0]
         seq_len = len(output.token_ids) - 1
+        mm: OmniPayload = output.multimodal_output
         # Extract codec codes from talker output
         # Expected shape: [8, seq_len] (8-layer RVQ codes)
         codec_codes = (
-            output.multimodal_output["code_predictor_codes"][-seq_len:]
-            .to(torch.long)
-            .transpose(0, 1)
-            .cpu()
-            .to(torch.long)
-            .reshape(-1)
-            .tolist()
+            mm["codes"]["audio"][-seq_len:].to(torch.long).transpose(0, 1).cpu().to(torch.long).reshape(-1).tolist()
         )  # 16, seq_len
         code2wav_inputs.append(
             OmniTokensPrompt(
