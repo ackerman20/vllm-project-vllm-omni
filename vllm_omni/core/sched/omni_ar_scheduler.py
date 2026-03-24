@@ -389,19 +389,17 @@ class OmniARScheduler(VLLMScheduler):
 
         # [Omni] Cleanup state for finished requests
         for req in stopped_running_reqs:
-            if req.request_id not in self.waiting_for_transfer_free:
-                if req.request_id in self.transfer_triggered_requests:
-                    self.transfer_triggered_requests.remove(req.request_id)
-                if req.request_id in self.active_kv_transfers:
-                    self.active_kv_transfers.remove(req.request_id)
+            rid = req.request_id
+            if rid not in self.waiting_for_transfer_free:
+                self.transfer_triggered_requests.discard(rid)
+                self.active_kv_transfers.discard(rid)
 
         # Same for preempted
         for req in stopped_preempted_reqs:
-            if req.request_id not in self.waiting_for_transfer_free:
-                if req.request_id in self.transfer_triggered_requests:
-                    self.transfer_triggered_requests.remove(req.request_id)
-                if req.request_id in self.active_kv_transfers:
-                    self.active_kv_transfers.remove(req.request_id)
+            rid = req.request_id
+            if rid not in self.waiting_for_transfer_free:
+                self.transfer_triggered_requests.discard(rid)
+                self.active_kv_transfers.discard(rid)
         # KV Connector: update state for finished KV Transfers.
         if kv_connector_output:
             self._update_from_kv_xfer_finished(kv_connector_output)
@@ -447,32 +445,27 @@ class OmniARScheduler(VLLMScheduler):
                 engine_core_outputs[0] = eco = EngineCoreOutputs()
             eco.scheduler_stats = stats
 
-        # This is where we free blocks that were held for transfer
+        # Process extraction acks from runner (inter-stage KV transfers + offload)
         try:
             kv_extracted_ids = getattr(model_runner_output, "kv_extracted_req_ids", None)
             if kv_extracted_ids:
                 for req_id in kv_extracted_ids:
-                    # Mark transfer as finished
                     if req_id in self.active_kv_transfers:
                         self.active_kv_transfers.remove(req_id)
-                        logger.debug(f"[Omni] KV Transfer finished for {req_id}")
+                        logger.debug("[Omni] KV Transfer finished for %s", req_id)
 
                     if req_id in self.waiting_for_transfer_free:
-                        # Now it's safe to free blocks
                         req = self.requests.get(req_id)
                         if req:
                             self.kv_cache_manager.free(req)
                             if req_id in self.requests:
                                 del self.requests[req_id]
-                            if req_id in self.transfer_triggered_requests:
-                                self.transfer_triggered_requests.remove(req_id)
-                            if req_id in self.active_kv_transfers:
-                                self.active_kv_transfers.remove(req_id)
-
-                            logger.debug(f"Freed blocks for {req_id} after transfer extraction")
+                            self.transfer_triggered_requests.discard(req_id)
+                            self.active_kv_transfers.discard(req_id)
+                            logger.debug("Freed blocks for %s after transfer extraction", req_id)
                         self.waiting_for_transfer_free.remove(req_id)
         except Exception:
-            init_logger(__name__).exception("Failed to process finished transfer requests")
+            init_logger(__name__).exception("Failed to process extraction acks")
 
         return engine_core_outputs
 
