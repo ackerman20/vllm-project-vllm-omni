@@ -254,7 +254,7 @@ class DiffusionWorker:
             self._sleep_saved_buffers = {name: buffer.cpu().clone() for name, buffer in model.named_buffers()}
 
         # Level 1: Offload weights; Level 2: Total Discard
-        offload_tags = ("weights",) if level >= 1 else tuple()
+        offload_tags = ("weights",) if level == 1 else tuple()
         allocator.sleep(offload_tags=offload_tags)
 
         current_omni_platform.empty_cache()
